@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ sys.dont_write_bytecode = True
 import live  # noqa: E402
 import ras_engine as ras  # noqa: E402
 
-# 주소에 적힌 대로 행동한다. 조각 하나는 10초이고 음성도 같은 길이를 내보낸다
+# 주소에 적힌 대로 행동한다. 조각 하나는 10초이고 음성도 같은 길이를 내보낸다. slow는 2초짜리를 0.1초마다 만든다
 FAKE = r'''#!%s
 import os, sys, time
 from pathlib import Path
@@ -34,11 +35,15 @@ count.write_text(str(n))
 if "fail" in url:
     sys.exit(f"[https @ 0x1] HTTP error 502 Bad Gateway {url}")
 text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n"
-for i in range(4):
+(count.parent / "args").write_text("\n".join(args))
+seconds, total = (2, 30) if "slow" in url else (1, int(url[-1])) if "tiny" in url else (10, 2 if "two" in url else 4)
+for i in range(total):
+    if "slow" in url:
+        time.sleep(0.1)
     (playlist.parent / f"s{i:05d}.ts").write_bytes(b"x")
-    text += f"#EXTINF:10.0,\ns{i:05d}.ts\n"
+    text += f"#EXTINF:{seconds}.0,\ns{i:05d}.ts\n"
     playlist.write_text(text)
-    sys.stdout.buffer.write(bytes(320000)); sys.stdout.flush()
+    sys.stdout.buffer.write(bytes(32000 * seconds)); sys.stdout.flush()
 if "once" in url and n == 1:
     sys.exit(1)
 if "short" in url:
@@ -148,9 +153,109 @@ class EngineTest(unittest.TestCase):
             self.assert_404("/".join(ready["url"].split("/")[:3]) + path)
 
     def test_waits_for_requested_buffer(self):
+        self.fake_models()
+        self.do("captions", on=True)
         self.do("open", id=1, url="http://example.com/ok", buffer=500)  # 90으로 제한된다
         self.assertEqual(wait(lambda: [m for m in list(self.sent) if m.get("have") == 40])[0]["need"], 90)
         self.assertFalse([m for m in self.sent if m["type"] == "ready"])
+
+    def test_starts_early_without_captions(self):
+        self.do("open", id=1, url="http://example.com/slow", buffer=30)
+        self.got("ready")
+        have = float(re.search(r"준비됨, ([\d.]+)초", (self.work / "log").read_text())[1])
+        self.assertTrue(6 <= have < 30, have)
+        self.assertEqual({m["need"] for m in self.sent if m["type"] == "buffering"}, {5})
+        args = (self.work / "args").read_text().split("\n")
+        self.assertEqual(args[args.index("-live_start_index") + 1], "-5")  # 받기는 설정한 버퍼만큼 앞에서 시작
+
+    def test_needs_three_segments(self):
+        self.do("open", id=1, url="http://example.com/two", buffer=10)
+        wait(lambda: [m for m in list(self.sent) if m.get("have") == 20])
+        self.assertFalse([m for m in self.sent if m["type"] == "ready"])
+
+    def test_needs_five_seconds(self):
+        self.do("open", id=1, url="http://example.com/tiny4", buffer=10)
+        wait(lambda: [m for m in list(self.sent) if m.get("have") == 4])
+        self.assertFalse([m for m in self.sent if m["type"] == "ready"])
+        self.do("open", id=2, url="http://example.com/tiny5", buffer=10)
+        self.assertEqual(self.got("ready")["id"], 2)
+
+    def play_slow(self, need):
+        self.fake_models()
+        self.do("open", id=1, url="http://example.com/slow", buffer=need)
+        self.got("ready")
+        self.do("pos", session=1, t=1.0)
+        self.do("captions", on=True)
+        fill = self.got("fill")
+        self.assertEqual((fill["session"], fill["need"]), (1, need))
+        self.assertLess(fill["have"], need)
+
+    def test_turning_captions_on_fills_buffer(self):
+        self.play_slow(30)
+        self.assertEqual(self.got("filled")["session"], 1)
+        self.assertGreaterEqual(self.engine.sessions[0].ahead(), 30)
+
+    def test_filling_ends_early(self):
+        for end in (lambda: self.do("captions", on=False),
+                    lambda: self.engine.sessions[0].proc.kill()):
+            self.sent.clear()
+            self.engine.count = 0
+            self.play_slow(90)  # 60초까지만 온다
+            end()
+            self.got("filled")
+            self.do("captions", on=False)
+            self.do("close")
+            wait(lambda: not self.engine.sessions)
+
+    def test_play_skips_filling(self):
+        self.play_slow(90)
+        self.do("play")
+        wait(lambda: not self.engine.filling)
+        count = len([m for m in self.sent if m["type"] == "fill"])
+        time.sleep(1.3)
+        self.assertEqual(len([m for m in self.sent if m["type"] in ("fill", "filled")]), count)
+
+    def test_enough_buffer_does_not_wait(self):
+        self.fake_models()
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        wait(lambda: self.engine.sessions[0].heard()[1] == 40)
+        self.do("pos", session=1, t=3.0)
+        wait(lambda: {"type": "ahead", "session": 1, "have": 37} in self.sent)
+        self.do("captions", on=True)
+        self.got("cue")
+        self.assertFalse([m for m in self.sent if m["type"] in ("fill", "filled")])
+
+    def test_buffer_is_reported_while_paused(self):
+        self.do("open", id=1, url="http://example.com/slow", buffer=30)
+        self.got("ready")
+        self.do("pos", session=1, t=1.0)  # 그 뒤로 위치를 보내지 않는다
+        wait(lambda: {"type": "ahead", "session": 1, "have": 59} in self.sent)
+
+    def test_captions_on_before_next_session_fills_it(self):
+        self.fake_models()
+        self.do("open", id=1, url="http://example.com/once", buffer=90)
+        self.got("ready", 2)
+        self.do("pos", session=1, t=30.0)
+        self.do("captions", on=True)
+        time.sleep(0.6)
+        self.assertFalse([m for m in self.sent if m["type"] == "fill"])  # 앞 세션은 끝까지 재생한다
+        self.do("pos", session=2, t=0.0)
+        self.assertEqual(self.got("fill")["session"], 2)
+
+    def test_header_values(self):
+        self.assertEqual(live.header_args("", "Mozilla/5.0 (X)"), ["-user_agent", "Mozilla/5.0 (X)"])
+        self.assertEqual(live.header_args("a" * 1000, "a" * 1001), ["-referer", "a" * 1000])
+        for bad in ("a\nb", "a\x00", "a\x7f", "a\x81b"):
+            self.assertEqual(live.header_args(bad, ""), [])
+
+    def test_extra_headers_reach_ffmpeg(self):
+        self.do("open", id=1, url="http://example.com/ok", buffer=10, referrer="https://example.com/", agent="A\r\nX: 1")
+        self.got("ready")
+        args = (self.work / "args").read_text().split("\n")
+        self.assertEqual(args[args.index("-referer") + 1], "https://example.com/")
+        self.assertLess(args.index("-referer"), args.index("-i"))
+        self.assertNotIn("-user_agent", args)
 
     def test_reconnects_and_keeps_old_session_until_played(self):
         self.do("open", id=1, url="http://example.com/once", buffer=30)

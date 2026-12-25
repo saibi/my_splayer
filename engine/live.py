@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -32,6 +33,8 @@ FFMPEG = "ffmpeg"
 CACHE = ras.HOME / "Library/Caches/my_splayer"
 LOG = ras.HOME / "Library/Logs/my_splayer.log"
 MIN_BUFFER, MAX_BUFFER = 10, 90
+START = 5.0                 # 자막이 꺼져 있으면 이만큼만 모으고 재생을 시작한다 (QSK)
+SEGMENTS = 3                # 조각이 이보다 적으면 시작하지 않는다. 앱이 목록을 다시 읽기 전에 다 재생해 멈춘다
 RETRY = (1.0, 2.0, 5.0)     # 이어서 실패할 때 다시 여는 간격(초). 다 쓰면 포기한다
 STEADY = 60.0               # 이만큼 받았으면 연결이 안정된 것으로 보고 실패 횟수를 잊는다
 STALL = 30.0                # 새 조각이 이만큼 없으면 끊긴 것으로 본다. 21초짜리 조각을 쓰는 방송이 있다
@@ -47,12 +50,21 @@ KEEP_CUES = 50
 Window = collections.namedtuple("Window", "session start pcm last")
 
 
-def command(url, need, folder):
+def header_args(referrer, agent):
+    """목록에 적힌 추가 헤더. 제어 문자가 있으면 다른 헤더를 끼워 넣을 수 있어 버린다"""
+    args = []
+    for option, value in (("-referer", referrer), ("-user_agent", agent)):
+        if value and len(value) <= 1000 and not any(unicodedata.category(c)[0] == "C" for c in value):
+            args += [option, value]
+    return args
+
+
+def command(url, need, folder, headers=()):
     """영상은 그대로 복사해 로컬 HLS로, 음성은 16kHz PCM으로 표준 출력에 내보낸다"""
     # 방송사가 보관한 분량이 길면 앞에서부터 받아 버퍼를 빨리 채운다. 너무 앞이면 로컬 목록에서 밀려난다
     back = max(3, math.ceil(need / 8) + 1)
     return [FFMPEG, "-v", "warning", "-nostdin", "-protocol_whitelist", "http,https,tcp,tls,crypto",
-            "-rw_timeout", "15000000", "-live_start_index", str(-back), "-i", url,
+            "-rw_timeout", "15000000", *headers, "-live_start_index", str(-back), "-i", url,
             # -map이 없으면 ffmpeg가 가장 큰 화질을 고른다
             "-sn", "-dn", "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "120",
             "-hls_flags", "delete_segments+independent_segments",
@@ -72,7 +84,7 @@ def playable(url):
 class Session:
     """ffmpeg 실행 한 번. 받은 조각과 음성을 갖고 있는다"""
 
-    def __init__(self, number, url, need, root):
+    def __init__(self, number, url, need, headers, root):
         self.number = number
         self.folder = root / secrets.token_hex(8)  # 다른 프로그램이 주소를 짐작하지 못하게
         self.folder.mkdir()
@@ -81,11 +93,13 @@ class Session:
         self.pcm, self.pcm_start = bytearray(), 0  # 남아 있는 음성과 그 앞에 버린 바이트 수
         self.pos = 0.0        # 앱이 알려준 재생 위치
         self.captioned = 0.0  # 자막을 만든 끝
+        self.segments = 0     # 로컬 목록의 조각 수
         self.ready = self.ended = False
+        self.quick = False    # 자막이 꺼져 있어 버퍼를 조금만 모으고 준비됐다
         self.changed, self.stamp = time.monotonic(), None
         self.started = self.changed
         self.errors = collections.deque(maxlen=20)  # ffmpeg가 남긴 마지막 줄들
-        self.proc = subprocess.Popen(command(url, need, self.folder), stdin=subprocess.DEVNULL,
+        self.proc = subprocess.Popen(command(url, need, self.folder, headers), stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.readers = [threading.Thread(target=work, daemon=True) for work in (self.read, self.read_errors)]
         for reader in self.readers:
@@ -124,7 +138,13 @@ class Session:
             return 0.0
         if stamp != self.stamp:
             self.stamp, self.changed = stamp, time.monotonic()
-        return sum(float(x) for x in re.findall(r"^#EXTINF:([\d.]+)", text, re.M))
+        lengths = re.findall(r"^#EXTINF:([\d.]+)", text, re.M)
+        self.segments = len(lengths)
+        return sum(map(float, lengths))
+
+    def ahead(self):
+        """재생 위치 뒤로 받아 둔 길이. 앱이 아는 재생 가능 범위는 목록 끝보다 앞에서 끝나 이보다 짧다"""
+        return max(0.0, self.heard()[1] - self.pos)
 
     def alive(self):
         limit = STALL if self.stamp else FIRST_SEGMENT
@@ -228,11 +248,12 @@ class Engine:
         self.root.mkdir()
         self.servers, self.send = servers, send
         self.commands = queue.Queue()  # 표준 입력에서 읽은 명령. None이면 끝낸다
-        self.channel = None            # 받고 있는 (번호, 주소, 버퍼 길이)
+        self.channel = None            # 받고 있는 (번호, 주소, 버퍼 길이, 추가 헤더)
         self.sessions = []             # 오래된 것부터. 다시 연결하면 앞의 것을 다 재생할 때까지 함께 둔다
         self.count = self.failures = 0
         self.retry_at = None
-        self.next_report = 0.0
+        self.next_report = self.next_ahead = 0.0
+        self.filling = None            # 자막을 켜서 버퍼를 더 모으는 (세션, 길이). 앱은 재생을 멈추고 기다린다
         self.captions = self.closed = False
         self.job = None
         self.wake = threading.Event()
@@ -252,11 +273,14 @@ class Engine:
             except queue.Empty:
                 pass
             self.tick()
+            self.fill()
+            self.report()
 
     def handle(self, message):
         kind = message.get("cmd")
         if kind == "open":
-            self.open(message["id"], str(message["url"]), float(message["buffer"]))
+            self.open(message["id"], str(message["url"]), float(message["buffer"]),
+                      header_args(str(message.get("referrer", "")), str(message.get("agent", ""))))
         elif kind == "close":
             self.close_sessions()
             self.reset_job()
@@ -264,29 +288,31 @@ class Engine:
             self.set_captions(bool(message["on"]))
         elif kind == "pos":
             self.moved(message["session"], float(message["t"]))
+        elif kind == "play":  # 사용자가 기다리지 않고 재생한다
+            self.filling = None
         elif kind == "log":
             ras.log("앱:", ras.clean(str(message["text"])))
 
-    def open(self, number, url, need):
+    def open(self, number, url, need, headers=()):
         self.close_sessions()
         if not playable(url):
             return self.send("error", id=number, text="http나 https 주소만 열 수 있습니다")
-        self.channel = (number, url, min(max(need, MIN_BUFFER), MAX_BUFFER))
+        self.channel = (number, url, min(max(need, MIN_BUFFER), MAX_BUFFER), headers)
         self.failures = 0
         self.reset_job()
         self.start()
 
     def close_sessions(self):
-        self.channel = self.retry_at = None
+        self.channel = self.retry_at = self.filling = None
         sessions, self.sessions = self.sessions, []
         for session in sessions:
             session.drop()
 
     def start(self):
-        number, url, need = self.channel
+        number, url, need, headers = self.channel
         self.count += 1
         try:
-            self.sessions = [*self.sessions, Session(self.count, url, need, self.root)]
+            self.sessions = [*self.sessions, Session(self.count, url, need, headers, self.root)]
         except OSError as exc:
             ras.log("ffmpeg를 실행하지 못함", exc)
             self.channel = None
@@ -296,7 +322,9 @@ class Engine:
     def tick(self):
         if not self.channel:
             return
-        number, _, need = self.channel
+        number, _, need, _ = self.channel
+        if not self.captions:
+            need = START
         now = time.monotonic()
         if self.retry_at is not None:
             if now >= self.retry_at:
@@ -308,8 +336,8 @@ class Engine:
         if now - session.started > STEADY:
             self.failures = 0
         if not session.ready:
-            if have >= need:
-                session.ready = True
+            if have >= need and session.segments >= SEGMENTS:
+                session.ready, session.quick = True, not self.captions
                 # 재생 중인 것과 다음에 넘어갈 것만 둔다. 방송이 자꾸 끊기면 쓰지 않을 세션이 쌓인다
                 for old in self.sessions[1:-1]:
                     old.drop()
@@ -322,6 +350,32 @@ class Engine:
                 self.send("buffering", id=number, have=int(have), need=int(need))
         if not session.alive():
             self.reconnect(session)
+
+    def fill(self):
+        """재생 중에 자막을 켰을 때, 설정한 버퍼가 모일 때까지 앱을 기다리게 한다"""
+        if not self.filling:
+            return
+        session, need = self.filling
+        have, now = session.ahead(), time.monotonic()
+        # 끊긴 세션은 더 모이지 않고, 자막을 만들 수 없으면 기다릴 까닭이 없다
+        if have >= need or session.ended or not self.job:
+            self.filling = None
+            self.send("filled", session=session.number)
+        elif now >= self.next_report:
+            self.next_report = now + 1
+            self.send("fill", session=session.number, have=int(have), need=int(need))
+
+    def start_filling(self, session):
+        if self.channel and session.ready and not session.ended and session.ahead() < self.channel[2]:
+            self.filling = session, self.channel[2]
+            self.next_report = 0.0
+
+    def report(self):
+        """재생 중인 세션의 버퍼를 1초마다 알린다. 일시정지한 동안에도 버퍼는 는다"""
+        now = time.monotonic()
+        if self.sessions and self.sessions[0].ready and now >= self.next_ahead:
+            self.next_ahead = now + 1
+            self.send("ahead", session=self.sessions[0].number, have=int(self.sessions[0].ahead()))
 
     def reconnect(self, session):
         number = self.channel[0]
@@ -347,6 +401,8 @@ class Engine:
                 self.sessions = [s for s in self.sessions if s.number >= number]
                 for s in old:
                     s.drop()
+                if old and self.captions and session.quick:  # 앞 세션을 보는 동안 자막을 켰다
+                    self.start_filling(session)
                 return
 
     # --- 자막 켜고 끄기 (주 스레드) ---
@@ -359,6 +415,8 @@ class Engine:
             self.servers.open()
         self.captions = on
         self.reset_job()
+        if on and self.sessions:
+            self.start_filling(self.sessions[0])
         if not on:
             # close로 막아 두지 않으면, 막 취소한 작업이 서버를 다시 띄울 수 있다
             self.servers.stop(close=True)

@@ -15,6 +15,7 @@ struct Channel: Identifiable, Hashable {
     let id: Int
     let name: String
     let url: String
+    var referrer = "", agent = ""  // 목록에 적힌 추가 헤더. 있어야만 열리는 채널이 있다
 }
 
 /// 기본 목록(iptv-org)에 호출 부호로 적힌 지역 방송의 이름 (DCL-Q2)
@@ -31,6 +32,7 @@ let stationNames = [
 func parsePlaylist(_ text: String) -> [Channel] {
     var channels: [Channel] = []
     var name: String?
+    var options: [String: String] = [:]
     for raw in text.split(whereSeparator: \.isNewline) {
         let line = raw.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\u{FEFF}")))
         if line.hasPrefix("#EXTINF") {
@@ -40,6 +42,12 @@ func parsePlaylist(_ text: String) -> [Channel] {
                 return c == "," && !quoted
             }
             name = comma.map { String(line[line.index(after: $0)...]) }
+            options = [:]  // 앞 항목에 주소가 없었으면 그 헤더가 남아 있다
+        } else if line.hasPrefix("#EXTVLCOPT:"), let equal = line.firstIndex(of: "=") {
+            let value = String(line[line.index(after: equal)...])
+            if value.count <= 1000, value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
+                options[String(line[..<equal].dropFirst("#EXTVLCOPT:".count))] = value
+            }
         } else if !line.isEmpty, !line.hasPrefix("#") {
             // 제어 문자가 든 주소는 URL이 고쳐 읽어 통과시키지만 엔진에는 원문이 간다
             let clean = line.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
@@ -49,12 +57,53 @@ func parsePlaylist(_ text: String) -> [Channel] {
                 })).trimmingCharacters(in: .whitespaces)
                 let first = title.prefix { $0 != " " }
                 if let station = stationNames[String(first)] { title = station + title.dropFirst(first.count) }
-                channels.append(Channel(id: channels.count, name: title.isEmpty ? host : title, url: line))
+                channels.append(Channel(id: channels.count, name: title.isEmpty ? host : title, url: line,
+                                        referrer: options["http-referrer"] ?? "", agent: options["http-user-agent"] ?? ""))
             }
             name = nil
+            options = [:]
         }
     }
     return channels
+}
+
+struct Country: Identifiable {
+    let id: String  // iptv-org의 코드. 영국만 표준(GB)과 달리 UK다
+    let name, english: String
+}
+
+/// iptv-org에 채널 목록이 있는 곳 (2026-12-25). 한국어 이름순이고 국제가 맨 앞이다
+let countries: [Country] = {
+    let codes = """
+    AD AE AF AG AL AM AO AR AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BN BO BQ BR BS BY BZ CA CD CG CH CI CL
+    CM CN CO CR CU CV CW CY CZ DE DK DO DZ EC EE EG EH ER ES ET FI FJ FO FR GE GF GG GH GL GM GN GP GQ GR GT
+    GU GY HK HN HR HT HU ID IE IL IN IQ IR IS IT JM JO JP KE KG KH KM KN KP KR KW KZ LA LB LC LI LK LT LU LV
+    LY MA MC MD ME MG MK ML MM MN MO MQ MR MT MU MV MW MX MY MZ NA NC NE NG NI NL NO NP NZ OM PA PE PF PG PH
+    PK PL PR PS PT PY QA RE RO RS RU RW SA SD SE SG SI SK SL SM SN SO SR SS SV SX SY TD TG TH TJ TM TN TR TT
+    TW TZ UA UG UK US UY UZ VA VC VE VG VN WS XK YE ZA ZW
+    """
+    let korean = Locale(identifier: "ko"), english = Locale(identifier: "en")
+    let list = codes.split(whereSeparator: \.isWhitespace).map { code in
+        let region = code == "UK" ? "GB" : String(code)
+        return Country(id: String(code), name: korean.localizedString(forRegionCode: region) ?? region,
+                       english: english.localizedString(forRegionCode: region) ?? region)
+    }
+    return [Country(id: "INT", name: "국제", english: "International")]
+        + list.sorted { $0.name.compare($1.name, locale: korean) == .orderedAscending }
+}()
+
+/// 한국어나 영어 이름의 일부, 또는 코드로 찾는다. 코드가 맞는 것, 이름의 앞부분이 맞는 것이 먼저다
+func findCountries(_ text: String) -> [Country] {
+    let text = text.trimmingCharacters(in: .whitespaces)
+    if text.isEmpty { return countries }
+    func rank(_ country: Country) -> Int? {
+        if country.id.caseInsensitiveCompare(text) == .orderedSame { return 0 }
+        let at = [country.name, country.english].compactMap { name in
+            name.range(of: text, options: [.caseInsensitive, .diacriticInsensitive]).map { $0.lowerBound == name.startIndex }
+        }
+        return at.isEmpty ? nil : at.contains(true) ? 1 : 2
+    }
+    return (0...2).flatMap { wanted in countries.filter { rank($0) == wanted } }
 }
 
 /// 다 받기 전에 크기를 센다. limit을 넘으면 nil
@@ -90,6 +139,25 @@ func fetchList(_ address: String, saved: URL) async -> [Channel] {
     }
     guard let data = try? Data(contentsOf: saved) else { return [] }
     return parsePlaylist(String(decoding: data, as: UTF8.self))
+}
+
+// MARK: - 창 크기
+
+/// 영상이 target 크기로 보이는 창. 화면보다 크면 비율을 지키며 줄이고, 왼쪽 위를 되도록 그대로 둔다
+func resized(window: NSRect, video: NSSize, target: NSSize, screen: NSRect) -> NSRect {
+    let extra = NSSize(width: window.width - video.width, height: window.height - video.height)
+    let scale = min(1, (screen.width - extra.width) / target.width, (screen.height - extra.height) / target.height)
+    let size = NSSize(width: (target.width * scale).rounded() + extra.width,
+                      height: (target.height * scale).rounded() + extra.height)
+    return NSRect(origin: NSPoint(x: min(max(window.minX, screen.minX), screen.maxX - size.width),
+                                  y: min(max(window.maxY - size.height, screen.minY), screen.maxY - size.height)), size: size)
+}
+
+/// 화면 가로를 다 쓰는 창. 사이드바는 없다고 본다. 높이가 모자라면 영상 양옆이 남는다
+func fitted(window: NSRect, video: NSSize, aspect: Double, screen: NSRect) -> NSRect {
+    let height = min((screen.width / aspect).rounded() + window.height - video.height, screen.height)
+    let y = min(max(window.maxY - height, screen.minY), screen.maxY - height)
+    return NSRect(x: screen.minX, y: y, width: screen.width, height: height)
 }
 
 // MARK: - 엔진과 주고받기
@@ -170,22 +238,35 @@ final class Engine {
 final class Model: ObservableObject {
     static let shared = Model()
     static let defaultBuffer = 30.0
-    static let defaultList = "https://iptv-org.github.io/iptv/countries/kr.m3u"
-    static let savedList = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("my_splayer/kr.m3u")  // 마지막에 받은 기본 목록
 
     @Published var channels: [Channel] = []
     @Published var selection: Int? { didSet { if selection != oldValue { open() } } }
     @Published var listNotice = ""     // 목록이 비어 있는 이유
+    @Published var country = UserDefaults.standard.string(forKey: "country")
+        .flatMap { code in countries.first { $0.id == code } } ?? countries.first { $0.id == "KR" }!
+    @Published var ownList = false     // 국가 목록 대신 사용자의 m3u 파일을 열었다
+    @Published var search = ""
+    @Published var columns = NavigationSplitViewVisibility.all {
+        didSet { if columns != .detailOnly { fittedWidth = false } }  // 사이드바가 다시 보이면 5는 끝났다
+    }
     @Published var status = ""         // 재생 상태나 오류
     @Published var captionStatus = ""
     @Published var caption = ""
-    @Published var ahead: Int?         // 남은 버퍼(초)
+    @Published var ahead: Int?         // 남은 버퍼(초). 엔진이 알려준다
     @Published var paused = false
+    @Published var filling = ""        // 재생 중에 자막을 켜서 버퍼를 모으는 동안의 안내. 비어 있지 않으면 재생을 멈춘다
+    @Published var muted = false
+    @Published var notice = ""         // 영상 위에 잠깐 보여주는 볼륨
     @Published var fullScreen = false
     @Published var captionsOn = UserDefaults.standard.bool(forKey: "captions")
 
     let player = AVPlayer()
+    weak var videoView: NSView?
+    private var noticeTimer: Task<Void, Never>?
+    private var skipFilling = false    // 기다리지 않기로 했다. 늦게 온 fill을 버린다
+    private var fittedWidth = false    // 5를 눌러 사이드바를 숨겼다
+    private var sizing: Task<Void, Never>?
+    private var settled = ContinuousClock.now  // 사이드바가 다 움직이는 때
     private var fetching: Task<Void, Never>?  // 기본 목록 받기. 다른 목록을 열면 취소한다
     private var engine: Engine?
     private var request = 0            // 채널을 열 때마다 는다. 앞 채널의 늦은 메시지를 버리는 데 쓴다
@@ -197,7 +278,9 @@ final class Model: ObservableObject {
     private var statusWatch: AnyCancellable?
 
     private init() {
-        player.isMuted = UserDefaults.standard.bool(forKey: "muted")  // 오래 틀어 두는 시험용: open ... --args -muted YES
+        muted = UserDefaults.standard.bool(forKey: "muted")  // 오래 틀어 두는 시험용: open ... --args -muted YES
+        player.isMuted = muted
+        player.volume = UserDefaults.standard.object(forKey: "volume") as? Float ?? 1
         player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.tick(time.seconds) }
         }
@@ -218,7 +301,7 @@ final class Model: ObservableObject {
                 self.log("멈춤 \(self.stalls)회째, 남은 버퍼 \(self.ahead ?? 0)초")
             }
         }
-        if let path = UserDefaults.standard.string(forKey: "playlist") { load(path) } else { loadDefault() }
+        if let path = UserDefaults.standard.string(forKey: "playlist") { load(path) } else { loadCountry() }
     }
 
     // MARK: 채널 목록
@@ -235,6 +318,8 @@ final class Model: ObservableObject {
         fetching?.cancel()
         selection = nil
         channels = []
+        search = ""
+        ownList = true
         guard let data = FileManager.default.contents(atPath: path) else {
             listNotice = "목록 파일을 읽을 수 없습니다\n\(path)"
             return
@@ -244,22 +329,51 @@ final class Model: ObservableObject {
         if !channels.isEmpty { UserDefaults.standard.set(path, forKey: "playlist") }
     }
 
-    /// iptv-org의 한국 채널 목록. 받지 못하면 마지막에 받은 것을 쓴다 (DCL)
-    func loadDefault() {
+    func choose(_ chosen: Country) {
+        country = chosen
+        UserDefaults.standard.set(chosen.id, forKey: "country")
+        loadCountry()
+    }
+
+    /// 고른 국가의 iptv-org 채널 목록. 받지 못하면 마지막에 받은 것을 쓴다 (DCL, QSK)
+    func loadCountry() {
         UserDefaults.standard.removeObject(forKey: "playlist")
         fetching?.cancel()
         selection = nil
         channels = []
+        search = ""
+        ownList = false
         listNotice = "채널 목록을 받는 중"
+        let code = country.id.lowercased()
+        let saved = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("my_splayer/\(code).m3u")
         // 받기 실패를 시험할 때: open ... --args -listURL https://127.0.0.1:1/
-        let address = UserDefaults.standard.string(forKey: "listURL") ?? Self.defaultList
+        let address = UserDefaults.standard.string(forKey: "listURL")
+            ?? "https://iptv-org.github.io/iptv/countries/\(code).m3u"
         fetching = Task {
-            let list = await fetchList(address, saved: Self.savedList)
+            let list = await fetchList(address, saved: saved)
             guard !Task.isCancelled else { return }
             channels = list
-            listNotice = list.isEmpty ? "기본 채널 목록을 받지 못했습니다\n인터넷 연결을 확인하세요" : ""
+            listNotice = list.isEmpty ? "\(country.name) 채널 목록을 받지 못했습니다\n인터넷 연결을 확인하세요" : ""
         }
     }
+
+    var shownChannels: [Channel] {
+        search.isEmpty ? channels : channels.filter { $0.name.localizedStandardContains(search) }
+    }
+
+    func focusSearch() {
+        columns = .all
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in  // 숨긴 사이드바가 나온 뒤
+            func find(_ view: NSView) -> NSSearchField? {
+                view as? NSSearchField ?? view.subviews.lazy.compactMap(find).first
+            }
+            if let window = videoView?.window, let field = window.contentView?.superview.flatMap(find) {
+                window.makeFirstResponder(field)
+            }
+        }
+    }
+
 
     // MARK: 채널 열기
 
@@ -275,7 +389,8 @@ final class Model: ObservableObject {
         guard startEngine() else { return }
         status = "연결하는 중"
         let saved = UserDefaults.standard.double(forKey: "buffer")
-        engine?.send(["cmd": "open", "id": request, "url": channels[selection].url,
+        let channel = channels[selection]
+        engine?.send(["cmd": "open", "id": request, "url": channel.url, "referrer": channel.referrer, "agent": channel.agent,
                       "buffer": saved == 0 ? Self.defaultBuffer : saved])
     }
 
@@ -286,6 +401,7 @@ final class Model: ObservableObject {
         caption = ""
         ahead = nil
         paused = false
+        filling = ""
     }
 
     private func startEngine() -> Bool {
@@ -325,6 +441,16 @@ final class Model: ObservableObject {
             captions.add(Cue(start: start, end: end, text: text), session: number)
             return
         }
+        if ["ahead", "fill", "filled"].contains(message.type) {
+            guard message.session == session, player.currentItem != nil else { return }
+            if let have = message.have { ahead = have }
+            if message.type == "fill", captionsOn, !skipFilling {
+                filling = "자막 준비 중 \(message.have ?? 0)/\(message.need ?? 0)초 (Space: 바로 재생)"
+                player.pause()
+            }
+            if message.type == "filled" { endFilling() }
+            return
+        }
         guard message.id == nil || message.id == request else { return }
         switch message.type {
         case "buffering":
@@ -362,7 +488,7 @@ final class Model: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, item === self.player.currentItem else { return }
                 self.status = ""
-                self.player.play()
+                self.resume()
             }
         }
     }
@@ -390,8 +516,27 @@ final class Model: ObservableObject {
         if let next { play(next) }
     }
 
+    /// 사용자가 멈췄거나 자막을 준비하는 중. Space를 누르면 재생한다
+    var waiting: Bool { paused || !filling.isEmpty }
+
+    private func resume() {
+        if !waiting { player.play() }
+    }
+
+    private func endFilling() {
+        if filling.isEmpty { return }
+        filling = ""
+        resume()
+    }
+
     func togglePause() {
         guard let item = player.currentItem else { return }
+        if !filling.isEmpty {
+            skipFilling = true
+            engine?.send(["cmd": "play"])
+            paused = false
+            return endFilling()
+        }
         paused.toggle()
         if !paused, player.currentTime() < oldest(item) {  // 오래 멈춰서 지워진 부분은 건너뛴다
             item.seek(to: oldest(item), completionHandler: nil)
@@ -399,21 +544,110 @@ final class Model: ObservableObject {
         paused ? player.pause() : player.play()
     }
 
+    // MARK: 볼륨
+
+    func changeVolume(_ steps: Float) {
+        player.volume = ((min(max(player.volume + steps * 0.05, 0), 1)) * 20).rounded() / 20
+        UserDefaults.standard.set(player.volume, forKey: "volume")
+        setMuted(false)
+    }
+
+    func setMuted(_ on: Bool) {
+        muted = on
+        player.isMuted = on
+        notice = on ? "음소거" : "볼륨 \(Int((player.volume * 100).rounded()))%"
+        noticeTimer?.cancel()
+        noticeTimer = Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            if !Task.isCancelled { notice = "" }
+        }
+    }
+
+    // MARK: 창 크기
+
+    private var aspect: Double {
+        let size = player.currentItem?.presentationSize ?? .zero
+        return size.width > 0 && size.height > 0 ? size.width / size.height : 16.0 / 9
+    }
+
+    /// 영상 가로 960이 1배. nil이면 화면 가로에 맞춘다 (QSK-Q2)
+    func resizeWindow(_ scale: Double?) {
+        guard !fullScreen else { return }
+        let changed = scale == nil ? columns != .detailOnly : fittedWidth
+        if scale == nil {
+            fittedWidth = fittedWidth || changed  // 직접 숨긴 사이드바는 나중에 다시 보여주지 않는다
+            columns = .detailOnly
+        } else if fittedWidth {
+            columns = .all
+        }
+        if changed { settled = .now + .seconds(0.4) }
+        // 사이드바가 움직인 뒤에 영상 크기를 잰다. 연달아 누르면 마지막 것만 한다
+        sizing?.cancel()
+        sizing = Task {
+            try? await Task.sleep(until: settled, clock: .continuous)
+            guard !Task.isCancelled, !fullScreen, let view = videoView, let window = view.window,
+                  let screen = window.screen?.visibleFrame else { return }
+            let frame = scale.map {
+                resized(window: window.frame, video: view.frame.size,
+                        target: NSSize(width: 960 * $0, height: 960 * $0 / aspect), screen: screen)
+            } ?? fitted(window: window.frame, video: view.frame.size, aspect: aspect, screen: screen)
+            window.setFrame(frame, display: true, animate: true)
+        }
+    }
+
+    // MARK: 키보드
+
+    /// 메뉴 단축키 대신 키 위치로 받는다. 메뉴로는 한글 입력 상태에서 동작하지 않고, 다른 창에서 치는 글자도 가로챈다.
+    /// 처리했으면 true
+    func press(_ event: NSEvent) -> Bool {
+        guard let window = videoView?.window, event.window === window else { return false }
+        if let text = window.firstResponder as? NSTextView {
+            if event.keyCode == 36, !text.hasMarkedText() {  // Return이면 검색 칸에서 나와 단축키를 다시 쓴다
+                window.makeFirstResponder(nil)
+                return true
+            }
+            return false
+        }
+        guard event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else { return false }
+        switch event.keyCode {
+        case 126: changeVolume(1)
+        case 125: changeVolume(-1)
+        case 49, 8, 3, 46, 18, 19, 20, 21, 23:
+            if event.isARepeat { return true }
+            switch event.keyCode {
+            case 49: togglePause()
+            case 8: toggleCaptions()
+            case 3: window.toggleFullScreen(nil)
+            case 46: setMuted(!muted)
+            case 18: resizeWindow(1)
+            case 19: resizeWindow(1.25)
+            case 20: resizeWindow(1.5)
+            case 21: resizeWindow(2)
+            default: resizeWindow(nil)
+            }
+        default: return false
+        }
+        return true
+    }
+
     func toggleCaptions() {
         captionsOn.toggle()
         UserDefaults.standard.set(captionsOn, forKey: "captions")
         engine?.send(["cmd": "captions", "on": captionsOn])
-        if !captionsOn { caption = "" }  // 만들어 둔 자막은 다시 켤 때 쓴다
+        skipFilling = false
+        if !captionsOn {
+            caption = ""  // 만들어 둔 자막은 다시 켤 때 쓴다
+            endFilling()
+        }
     }
 
     private func tick(_ time: Double) {
-        guard let item = player.currentItem, time.isFinite else { return }
+        guard player.currentItem != nil, time.isFinite else { return }
         let text = captionsOn ? captions.text(session: session, at: time) : ""
         if text != caption { caption = text }
         guard Int(time) != lastSecond else { return }
         lastSecond = Int(time)
         engine?.send(["cmd": "pos", "session": session, "t": time])
-        ahead = item.seekableTimeRanges.last.map { max(0, Int($0.timeRangeValue.end.seconds - time)) }
         captions.forget(before: time - 60, session: session)
         if lastSecond % 60 == 0 { log("재생 \(lastSecond)초, 남은 버퍼 \(ahead ?? 0)초, 멈춤 \(stalls)회") }
     }
@@ -425,12 +659,17 @@ final class Model: ObservableObject {
 
 // MARK: - 화면
 
+final class PlayerView: NSView {
+    override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(nil) }  // 검색 칸에서 나온다
+}
+
 struct VideoView: NSViewRepresentable {
-    let player: AVPlayer
+    let model: Model
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        let layer = AVPlayerLayer(player: player)
+        let view = PlayerView()
+        model.videoView = view
+        let layer = AVPlayerLayer(player: model.player)
         layer.backgroundColor = .black
         view.layer = layer
         view.wantsLayer = true
@@ -440,14 +679,91 @@ struct VideoView: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) {}
 }
 
-struct ContentView: View {
+/// 글자를 쳐서 국가를 찾는 콤보박스. 팝오버는 다른 창이라 단축키와 부딪히지 않는다
+struct CountryPicker: View {
     @ObservedObject var model = Model.shared
-    @State private var columns = NavigationSplitViewVisibility.all
+    @State private var open = false
+    @State private var text = ""
+    @State private var marked: String?  // Return을 누르면 고를 국가
+    @FocusState private var focused: Bool
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columns) {
-            List(model.channels, selection: $model.selection) { Text($0.name) }
-                .overlay { if model.channels.isEmpty { openPrompt } }
+        Button { open.toggle() } label: {
+            HStack {
+                Text(model.ownList ? "내 m3u 파일" : model.country.name).lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").font(.caption)
+            }
+        }
+        .accessibilityLabel("국가")
+        .accessibilityValue(model.ownList ? "내 m3u 파일" : model.country.name)
+        .popover(isPresented: $open, arrowEdge: .bottom) { list }
+    }
+
+    private var list: some View {
+        let found = findCountries(text)
+        return VStack {
+            TextField("국가 검색", text: $text)
+                .focused($focused)
+                .onSubmit {  // found는 옛 목록일 수 있다
+                    let found = findCountries(text)
+                    if let country = found.first(where: { $0.id == marked }) ?? found.first { choose(country) }
+                }
+                .onKeyPress(.downArrow) { move(1, found) }
+                .onKeyPress(.upArrow) { move(-1, found) }
+            ScrollViewReader { scroll in
+                List(found) { country in
+                    Button { choose(country) } label: {
+                        Text(country.name).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(country.id == marked ? Color.accentColor.opacity(0.3) : .clear)
+                }
+                .overlay { if found.isEmpty { Text("맞는 국가가 없습니다").foregroundStyle(.secondary) } }
+                .onChange(of: marked) { if let marked { scroll.scrollTo(marked) } }
+                .onAppear {
+                    text = ""
+                    marked = model.country.id
+                    focused = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {  // 목록이 그려진 뒤
+                        if let marked { scroll.scrollTo(marked, anchor: .center) }
+                    }
+                }
+            }
+        }
+        .padding().frame(width: 240, height: 360)
+        .onDisappear {  // 닫히면 채널 검색 칸이 포커스를 받아 단축키가 글자로 들어간다
+            DispatchQueue.main.async { model.videoView?.window?.makeFirstResponder(nil) }
+        }
+        .onChange(of: text) { marked = text.isEmpty ? model.country.id : findCountries(text).first?.id }
+    }
+
+    private func move(_ step: Int, _ found: [Country]) -> KeyPress.Result {
+        let at = found.firstIndex { $0.id == marked } ?? 0
+        if !found.isEmpty { marked = found[min(max(at + step, 0), found.count - 1)].id }
+        return .handled
+    }
+
+    private func choose(_ country: Country) {
+        open = false
+        model.choose(country)
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var model = Model.shared
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $model.columns) {
+            let shown = model.shownChannels
+            List(shown, selection: $model.selection) { Text($0.name) }
+                .overlay {
+                    if model.channels.isEmpty { openPrompt } else if shown.isEmpty {
+                        Text("맞는 채널이 없습니다").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .safeAreaInset(edge: .top) { CountryPicker().padding(.horizontal, 10) }
+                .searchable(text: $model.search, placement: .sidebar, prompt: "채널 검색")
                 .navigationSplitViewColumnWidth(min: 160, ideal: 200)
         } detail: {
             VStack(spacing: 0) {
@@ -459,11 +775,11 @@ struct ContentView: View {
         .toolbar(model.fullScreen ? .hidden : .automatic, for: .windowToolbar)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
             model.fullScreen = true
-            columns = .detailOnly
+            model.columns = .detailOnly
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             model.fullScreen = false
-            columns = .all
+            model.columns = .all
         }
     }
 
@@ -471,7 +787,7 @@ struct ContentView: View {
         VStack(spacing: 12) {
             Text(model.listNotice)
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button("기본 채널 목록") { model.loadDefault() }
+            Button("채널 목록 새로 받기") { model.loadCountry() }
             Button("m3u 파일 열기") { model.choosePlaylist() }
         }.padding()
     }
@@ -479,9 +795,18 @@ struct ContentView: View {
     private var video: some View {
         GeometryReader { area in
             ZStack(alignment: .bottom) {
-                VideoView(player: model.player)
-                if !model.status.isEmpty {
-                    Text(model.status).font(.title3).foregroundStyle(.white).padding()
+                VideoView(model: model)
+                if !model.notice.isEmpty {
+                    Text(model.notice).font(.title2).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        .padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                let message = model.status.isEmpty ? model.filling : model.status
+                if !message.isEmpty {
+                    Text(message).font(.title3).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6)).padding()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if !model.caption.isEmpty {
@@ -500,8 +825,9 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 16) {
-            Button(model.paused ? "재생" : "일시정지") { model.togglePause() }.disabled(model.ahead == nil)
+            Button(model.waiting ? "재생" : "일시정지") { model.togglePause() }.disabled(model.ahead == nil)
             if let ahead = model.ahead { Text("버퍼 \(ahead)초").monospacedDigit() }
+            if model.muted { Text("음소거") }
             Spacer()
             Text(model.captionStatus).foregroundStyle(.secondary).lineLimit(1)
             Toggle("자막", isOn: Binding(get: { model.captionsOn }, set: { _ in model.toggleCaptions() }))
@@ -515,8 +841,8 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Slider(value: $buffer, in: 10...90, step: 5) { Text("버퍼 \(Int(buffer))초").monospacedDigit() }
-            Text("길수록 끊김에 강하지만 시작이 늦습니다. 90초면 1분 넘게 기다릴 수 있습니다. 다음에 채널을 열 때부터 적용됩니다.")
+            Slider(value: $buffer, in: 10...90, step: 5) { Text("자막 버퍼 \(Int(buffer))초").monospacedDigit() }
+            Text("자막을 켰을 때 재생 전에 모으는 길이입니다. 길수록 자막이 여유 있게 준비되지만 시작이 늦습니다. 90초면 1분 넘게 기다릴 수 있습니다. 자막을 끄면 이 값과 상관없이 바로 시작합니다. 다음에 채널을 열 때부터 적용됩니다.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(20).frame(width: 420)
@@ -524,6 +850,12 @@ struct SettingsView: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { Model.shared.press(event) } ? nil : event
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
@@ -537,13 +869,25 @@ struct SplayerApp: App {
             .commands {
                 CommandGroup(replacing: .newItem) {
                     Button("m3u 파일 열기...") { model.choosePlaylist() }.keyboardShortcut("o")
-                    Button("기본 채널 목록") { model.loadDefault() }
+                    Button("채널 목록 새로 받기") { model.loadCountry() }
+                    Button("채널 검색") { model.focusSearch() }.keyboardShortcut("f")
                 }
                 CommandMenu("재생") {
-                    Button(model.paused ? "재생" : "일시정지") { model.togglePause() }.keyboardShortcut(.space, modifiers: [])
-                    Button(model.captionsOn ? "자막 끄기" : "자막 켜기") { model.toggleCaptions() }
-                        .keyboardShortcut("c", modifiers: [])
-                    Button("전체 화면") { NSApp.keyWindow?.toggleFullScreen(nil) }.keyboardShortcut("f", modifiers: [])
+                    // 수식키 없는 키는 Model.press가 받는다
+                    Button(model.waiting ? "재생 (Space)" : "일시정지 (Space)") { model.togglePause() }
+                    Button(model.captionsOn ? "자막 끄기 (C)" : "자막 켜기 (C)") { model.toggleCaptions() }
+                    Divider()
+                    Button("볼륨 올리기 (위 화살표)") { model.changeVolume(1) }
+                    Button("볼륨 내리기 (아래 화살표)") { model.changeVolume(-1) }
+                    Button(model.muted ? "음소거 해제 (M)" : "음소거 (M)") { model.setMuted(!model.muted) }
+                    Divider()
+                    Button("1배 (1)") { model.resizeWindow(1) }
+                    Button("1.25배 (2)") { model.resizeWindow(1.25) }
+                    Button("1.5배 (3)") { model.resizeWindow(1.5) }
+                    Button("2배 (4)") { model.resizeWindow(2) }
+                    Button("화면 가로에 맞추기 (5)") { model.resizeWindow(nil) }
+                    Button("전체 화면 (F)") { model.videoView?.window?.toggleFullScreen(nil) }
+                    Divider()
                     Button("다시 연결") { model.open() }.keyboardShortcut("r").disabled(model.selection == nil)
                 }
             }
@@ -576,10 +920,17 @@ func selfCheck() {
     #EXTINF:-1,HLAO-DTV
     https://example.com/2.m3u8
     #EXTINF:-1 http-referrer="http://example.com/",TV HLAN-DTV
-    #EXTVLCOPT:http-referrer=http://example.com/
+    #EXTVLCOPT:http-referrer=http://example.com/?a=b
+    #EXTVLCOPT:http-user-agent=A\u{1}B
     https://example.com/3.m3u8
+    https://example.com/4.m3u8
     """
-    precondition(parsePlaylist(stations).map(\.name) == ["춘천MBC (480p) [Not 24/7]", "MBC충북", "TV HLAN-DTV"])
+    precondition(parsePlaylist(stations).map(\.referrer) == ["", "", "http://example.com/?a=b", ""])
+    precondition(parsePlaylist(stations).allSatisfy { $0.agent.isEmpty })  // 제어 문자가 있으면 버린다
+    let missing = "#EXTINF:-1,A\n#EXTVLCOPT:http-referrer=https://example.com/\n#EXTVLCOPT:http-user-agent=X\n"
+        + "#EXTINF:-1,B\nhttps://example.com/b.m3u8"  // A에 주소가 없다
+    precondition(parsePlaylist(missing).map { [$0.name, $0.referrer, $0.agent] } == [["B", "", ""]])
+    precondition(parsePlaylist(stations).map(\.name) == ["춘천MBC (480p) [Not 24/7]", "MBC충북", "TV HLAN-DTV", "example.com"])
     precondition(parsePlaylist("https://example.com/a\u{0}b\nhttps://example.com/ok").map(\.url) == ["https://example.com/ok"])
 
     let saved = FileManager.default.temporaryDirectory.appendingPathComponent("my_splayer-check-\(getpid()).m3u")
@@ -600,11 +951,30 @@ func selfCheck() {
         precondition(none.isEmpty)
         try! Data(stations.utf8).write(to: saved)
         let last = await fetchList(refused, saved: saved)
-        precondition(last.count == 3)
+        precondition(last.count == 4)
         try? FileManager.default.removeItem(at: saved)
         done.signal()
     }
     done.wait()
+
+    precondition(countries.count == 194 && countries[0].id == "INT" && Set(countries.map(\.id)).count == 194)
+    precondition(["일본", " japan ", "jp"].allSatisfy { findCountries($0).map(\.id) == ["JP"] })
+    precondition(findCountries("일").first?.id == "JP" && findCountries("일").contains { $0.id == "DE" })
+    precondition(["us", "de"].allSatisfy { findCountries($0).first?.id == $0.uppercased() })
+    precondition(findCountries("uk").first?.name == "영국" && findCountries("Cote").first?.id == "CI")
+    precondition(findCountries("없는 나라").isEmpty)
+    precondition(findCountries("").count == 194)
+
+    let screen = NSRect(x: 0, y: 0, width: 1728, height: 1084)
+    let window = NSRect(x: 300, y: 200, width: 1100, height: 600), video = NSSize(width: 900, height: 520)
+    let one = resized(window: window, video: video, target: NSSize(width: 960, height: 540), screen: screen)
+    precondition(one == NSRect(x: 300, y: 180, width: 1160, height: 620), "\(one)")
+    let two = resized(window: window, video: video, target: NSSize(width: 1920, height: 1080), screen: screen)
+    precondition(two.width == 1728 && two.height == 940 && screen.contains(two), "\(two)")  // 화면에 맞게 줄어든다
+    let wide = fitted(window: window, video: video, aspect: 16.0 / 9, screen: screen)
+    precondition(wide.width == 1728 && wide.height == 1052 && screen.contains(wide), "\(wide)")
+    let flat = NSRect(x: 0, y: 0, width: 2560, height: 1440)
+    precondition(fitted(window: window, video: video, aspect: 16.0 / 9, screen: flat) == flat)
 
     let line = #"{"type":"cue","session":3,"start":1.5,"end":4,"text":"안녕"}"#
     let message = try! JSONDecoder().decode(Message.self, from: Data(line.utf8))
