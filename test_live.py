@@ -204,6 +204,14 @@ class EngineTest(unittest.TestCase):
         self.assertIn("http", self.got("error")["text"])
         self.assertFalse((self.work / "count").exists())
 
+    def test_broken_address_does_not_stop_engine(self):
+        for url in ("https://example.com/a\0b", "http://[bad/x"):
+            self.sent.clear()
+            self.do("open", id=1, url=url, buffer=10)
+            self.assertIn("http", self.got("error")["text"])
+        self.do("open", id=2, url="https://example.com/ok", buffer=10)
+        self.got("ready")
+
     def fake_models(self, speech=((1.0, 5.0),)):
         self.windows = []
 

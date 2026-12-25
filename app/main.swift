@@ -17,6 +17,16 @@ struct Channel: Identifiable, Hashable {
     let url: String
 }
 
+/// 기본 목록(iptv-org)에 호출 부호로 적힌 지역 방송의 이름 (DCL-Q2)
+let stationNames = [
+    "HLAJ-DTV": "제주MBC", "HLAM-DTV": "목포MBC", "HLAN-DTV": "춘천MBC", "HLAO-DTV": "MBC충북",
+    "HLAQ-DTV": "MBC강원영동", "HLAT-DTV": "여수MBC", "HLAW-DTV": "안동MBC", "HLCG-DTV": "G1방송",
+    "HLCN-DTV": "광주MBC", "HLCQ-DTV": "대전MBC", "HLCT-DTV": "대구MBC", "HLCX-DTV": "전주MBC",
+    "HLDE-DTV": "TBC대구방송", "HLDG-DTV": "KNN부산경남방송", "HLDH-DTV": "KBC광주방송", "HLDP-DTV": "UBC울산방송",
+    "HLDQ-DTV": "JTV전주방송", "HLDR-DTV": "CJB청주방송", "HLKJ-DTV": "JIBS제주방송", "HLKU-DTV": "부산MBC",
+    "HLQS-DTV": "OBS경인TV",
+]
+
 /// m3u에서 이름과 http(s) 주소를 읽는다. 받은 파일이므로 이름의 제어 문자는 없앤다
 func parsePlaylist(_ text: String) -> [Channel] {
     var channels: [Channel] = []
@@ -31,16 +41,55 @@ func parsePlaylist(_ text: String) -> [Channel] {
             }
             name = comma.map { String(line[line.index(after: $0)...]) }
         } else if !line.isEmpty, !line.hasPrefix("#") {
-            if let url = URL(string: line), ["http", "https"].contains(url.scheme?.lowercased()), let host = url.host {
-                let title = String(String.UnicodeScalarView((name ?? "").unicodeScalars.filter {
+            // 제어 문자가 든 주소는 URL이 고쳐 읽어 통과시키지만 엔진에는 원문이 간다
+            let clean = line.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            if clean, let url = URL(string: line), ["http", "https"].contains(url.scheme?.lowercased()), let host = url.host {
+                var title = String(String.UnicodeScalarView((name ?? "").unicodeScalars.filter {
                     !CharacterSet.controlCharacters.contains($0)
                 })).trimmingCharacters(in: .whitespaces)
+                let first = title.prefix { $0 != " " }
+                if let station = stationNames[String(first)] { title = station + title.dropFirst(first.count) }
                 channels.append(Channel(id: channels.count, name: title.isEmpty ? host : title, url: line))
             }
             name = nil
         }
     }
     return channels
+}
+
+/// 다 받기 전에 크기를 센다. limit을 넘으면 nil
+func collect<Bytes: AsyncSequence>(_ bytes: Bytes, limit: Int) async throws -> Data? where Bytes.Element == UInt8 {
+    var data = Data()
+    for try await byte in bytes {
+        guard data.count < limit else { return nil }
+        data.append(byte)
+    }
+    return data
+}
+
+/// 실패하면 nil. 전체를 10초와 1MB로 제한한다
+func download(_ url: URL) async -> Data? {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForResource = 10
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    guard let (bytes, response) = try? await session.bytes(from: url),
+          (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return try? await collect(bytes, limit: 1_000_000)
+}
+
+/// 목록을 받아 saved에 저장한다. 받지 못했거나 채널이 없으면 저장해 둔 마지막 목록을 준다
+func fetchList(_ address: String, saved: URL) async -> [Channel] {
+    if let url = URL(string: address), let data = await download(url) {
+        let channels = parsePlaylist(String(decoding: data, as: UTF8.self))
+        if !channels.isEmpty {
+            try? FileManager.default.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: saved, options: .atomic)
+            return channels
+        }
+    }
+    guard let data = try? Data(contentsOf: saved) else { return [] }
+    return parsePlaylist(String(decoding: data, as: UTF8.self))
 }
 
 // MARK: - 엔진과 주고받기
@@ -121,10 +170,13 @@ final class Engine {
 final class Model: ObservableObject {
     static let shared = Model()
     static let defaultBuffer = 30.0
+    static let defaultList = "https://iptv-org.github.io/iptv/countries/kr.m3u"
+    static let savedList = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("my_splayer/kr.m3u")  // 마지막에 받은 기본 목록
 
     @Published var channels: [Channel] = []
     @Published var selection: Int? { didSet { if selection != oldValue { open() } } }
-    @Published var listError = ""
+    @Published var listNotice = ""     // 목록이 비어 있는 이유
     @Published var status = ""         // 재생 상태나 오류
     @Published var captionStatus = ""
     @Published var caption = ""
@@ -134,6 +186,7 @@ final class Model: ObservableObject {
     @Published var captionsOn = UserDefaults.standard.bool(forKey: "captions")
 
     let player = AVPlayer()
+    private var fetching: Task<Void, Never>?  // 기본 목록 받기. 다른 목록을 열면 취소한다
     private var engine: Engine?
     private var request = 0            // 채널을 열 때마다 는다. 앞 채널의 늦은 메시지를 버리는 데 쓴다
     private var session = 0
@@ -165,7 +218,7 @@ final class Model: ObservableObject {
                 self.log("멈춤 \(self.stalls)회째, 남은 버퍼 \(self.ahead ?? 0)초")
             }
         }
-        if let path = UserDefaults.standard.string(forKey: "playlist") { load(path) }
+        if let path = UserDefaults.standard.string(forKey: "playlist") { load(path) } else { loadDefault() }
     }
 
     // MARK: 채널 목록
@@ -179,15 +232,33 @@ final class Model: ObservableObject {
     }
 
     func load(_ path: String) {
+        fetching?.cancel()
         selection = nil
         channels = []
         guard let data = FileManager.default.contents(atPath: path) else {
-            listError = "목록 파일을 읽을 수 없습니다\n\(path)"
+            listNotice = "목록 파일을 읽을 수 없습니다\n\(path)"
             return
         }
         channels = parsePlaylist(String(decoding: data, as: UTF8.self))
-        listError = channels.isEmpty ? "채널이 없는 파일입니다\n\(path)" : ""
+        listNotice = channels.isEmpty ? "채널이 없는 파일입니다\n\(path)" : ""
         if !channels.isEmpty { UserDefaults.standard.set(path, forKey: "playlist") }
+    }
+
+    /// iptv-org의 한국 채널 목록. 받지 못하면 마지막에 받은 것을 쓴다 (DCL)
+    func loadDefault() {
+        UserDefaults.standard.removeObject(forKey: "playlist")
+        fetching?.cancel()
+        selection = nil
+        channels = []
+        listNotice = "채널 목록을 받는 중"
+        // 받기 실패를 시험할 때: open ... --args -listURL https://127.0.0.1:1/
+        let address = UserDefaults.standard.string(forKey: "listURL") ?? Self.defaultList
+        fetching = Task {
+            let list = await fetchList(address, saved: Self.savedList)
+            guard !Task.isCancelled else { return }
+            channels = list
+            listNotice = list.isEmpty ? "기본 채널 목록을 받지 못했습니다\n인터넷 연결을 확인하세요" : ""
+        }
     }
 
     // MARK: 채널 열기
@@ -398,8 +469,9 @@ struct ContentView: View {
 
     private var openPrompt: some View {
         VStack(spacing: 12) {
-            Text(model.listError.isEmpty ? "채널 목록(m3u)을 여세요" : model.listError)
+            Text(model.listNotice)
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("기본 채널 목록") { model.loadDefault() }
             Button("m3u 파일 열기") { model.choosePlaylist() }
         }.padding()
     }
@@ -465,6 +537,7 @@ struct SplayerApp: App {
             .commands {
                 CommandGroup(replacing: .newItem) {
                     Button("m3u 파일 열기...") { model.choosePlaylist() }.keyboardShortcut("o")
+                    Button("기본 채널 목록") { model.loadDefault() }
                 }
                 CommandMenu("재생") {
                     Button(model.paused ? "재생" : "일시정지") { model.togglePause() }.keyboardShortcut(.space, modifiers: [])
@@ -496,6 +569,42 @@ func selfCheck() {
     precondition(list.map(\.name) == ["채널 1 (1080p)", "example.com", "마지막"], "\(list)")
     precondition(list.map(\.id) == [0, 1, 2])
     precondition(parsePlaylist("").isEmpty)
+
+    let stations = """
+    #EXTINF:-1 tvg-id="HLANDTV.kr@SD",HLAN-DTV (480p) [Not 24/7]
+    https://example.com/1.m3u8
+    #EXTINF:-1,HLAO-DTV
+    https://example.com/2.m3u8
+    #EXTINF:-1 http-referrer="http://example.com/",TV HLAN-DTV
+    #EXTVLCOPT:http-referrer=http://example.com/
+    https://example.com/3.m3u8
+    """
+    precondition(parsePlaylist(stations).map(\.name) == ["춘천MBC (480p) [Not 24/7]", "MBC충북", "TV HLAN-DTV"])
+    precondition(parsePlaylist("https://example.com/a\u{0}b\nhttps://example.com/ok").map(\.url) == ["https://example.com/ok"])
+
+    let saved = FileManager.default.temporaryDirectory.appendingPathComponent("my_splayer-check-\(getpid()).m3u")
+    let refused = "https://127.0.0.1:1/"  // 바로 거절되는 주소
+    let done = DispatchSemaphore(value: 0)
+    Task.detached {
+        let bytes = AsyncStream<UInt8> { stream in
+            for _ in 0..<5 { stream.yield(65) }
+            stream.finish()
+        }
+        let fits = try! await collect(bytes, limit: 5)
+        precondition(fits?.count == 5)
+        let endless = AsyncStream<UInt8> { 65 }  // 끝까지 받으려 하면 여기서 멈춘다
+        let tooBig = try! await collect(endless, limit: 5)
+        precondition(tooBig == nil)
+
+        let none = await fetchList(refused, saved: saved)
+        precondition(none.isEmpty)
+        try! Data(stations.utf8).write(to: saved)
+        let last = await fetchList(refused, saved: saved)
+        precondition(last.count == 3)
+        try? FileManager.default.removeItem(at: saved)
+        done.signal()
+    }
+    done.wait()
 
     let line = #"{"type":"cue","session":3,"start":1.5,"end":4,"text":"안녕"}"#
     let message = try! JSONDecoder().decode(Message.self, from: Data(line.utf8))

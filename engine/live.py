@@ -61,6 +61,14 @@ def command(url, need, folder):
             "-ac", "1", "-ar", str(ras.RATE), "-f", "s16le", "pipe:1"]
 
 
+def playable(url):
+    """ffmpeg에 넘길 수 있는 주소인지. 목록은 받은 파일이라 무엇이든 들어 있을 수 있다"""
+    try:
+        return "\0" not in url and urllib.parse.urlsplit(url).scheme.lower() in ("http", "https")
+    except ValueError:  # "http://[" 같은 주소
+        return False
+
+
 class Session:
     """ffmpeg 실행 한 번. 받은 조각과 음성을 갖고 있는다"""
 
@@ -261,7 +269,7 @@ class Engine:
 
     def open(self, number, url, need):
         self.close_sessions()
-        if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        if not playable(url):
             return self.send("error", id=number, text="http나 https 주소만 열 수 있습니다")
         self.channel = (number, url, min(max(need, MIN_BUFFER), MAX_BUFFER))
         self.failures = 0
