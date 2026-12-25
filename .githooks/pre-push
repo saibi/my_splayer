@@ -1,0 +1,10 @@
+#!/bin/sh
+. "$(dirname "$0")/check-secrets"
+while read -r _ local _ remote; do
+  case $local in *[!0]*) ;; *) continue ;; esac   # 브랜치 삭제
+  if git cat-file -e "$remote^{commit}" 2>/dev/null; then
+    scan log -m "$remote..$local" || exit 1
+  else
+    scan log -m "$local" --not --remotes || exit 1
+  fi
+done
