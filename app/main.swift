@@ -275,6 +275,7 @@ final class Model: ObservableObject {
     private var captions = Captions()
     private var stalls = 0
     private var lastSecond = -1
+    private var placed = false         // 새 세션을 맨 앞으로 옮겼다. 그 전의 재생 위치는 방송 끝 쪽이라 쓰지 않는다
     private var statusWatch: AnyCancellable?
 
     private init() {
@@ -471,6 +472,7 @@ final class Model: ObservableObject {
         session = number
         captions.forget(before: 0, session: number)
         lastSecond = -1
+        placed = false
         let item = AVPlayerItem(url: url)
         statusWatch = item.publisher(for: \.status).receive(on: DispatchQueue.main).sink { [weak self, weak item] state in
             MainActor.assumeIsolated {
@@ -480,6 +482,8 @@ final class Model: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
+        // 넘어간 것을 바로 알린다. 늦으면 엔진이 이 세션을 쓰지 않는 것으로 보고 지울 수 있다
+        engine?.send(["cmd": "pos", "session": session, "t": 0])
     }
 
     /// 그냥 재생하면 방송 끝부분에서 시작해 버퍼가 없다. 받아 둔 가장 앞에서 시작한다
@@ -487,6 +491,7 @@ final class Model: ObservableObject {
         item.seek(to: oldest(item), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, item === self.player.currentItem else { return }
+                self.placed = true
                 self.status = ""
                 self.resume()
             }
@@ -642,7 +647,7 @@ final class Model: ObservableObject {
     }
 
     private func tick(_ time: Double) {
-        guard player.currentItem != nil, time.isFinite else { return }
+        guard placed, player.currentItem != nil, time.isFinite else { return }
         let text = captionsOn ? captions.text(session: session, at: time) : ""
         if text != caption { caption = text }
         guard Int(time) != lastSecond else { return }

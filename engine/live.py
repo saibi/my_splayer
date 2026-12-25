@@ -29,7 +29,9 @@ from pathlib import Path
 
 import ras_engine as ras
 
-FFMPEG = "ffmpeg"
+FFMPEG, FFPROBE = "ffmpeg", "ffprobe"
+PROBE = 5.0                 # 첫 조각을 재는 시간의 한도(초). 보통 0.05초 걸린다
+MUX_DELAY = 1.4             # ffmpeg가 mpegts 조각의 시각에 늘 더하는 값(초)
 CACHE = ras.HOME / "Library/Caches/my_splayer"
 LOG = ras.HOME / "Library/Logs/my_splayer.log"
 MIN_BUFFER, MAX_BUFFER = 10, 90
@@ -90,7 +92,10 @@ class Session:
         self.folder.mkdir()
         self.playlist = self.folder / "live.m3u8"
         self.lock = threading.Lock()
-        self.pcm, self.pcm_start = bytearray(), 0  # 남아 있는 음성과 그 앞에 버린 바이트 수
+        # 남아 있는 음성과, 그 첫 바이트의 재생 시각(바이트 단위). 앞이 무음으로 채워졌으면 음수에서 시작한다
+        self.pcm, self.pcm_start = bytearray(), 0
+        self.lead = None      # PCM 앞에 채워진 무음의 길이(초). 재기 전에는 None
+        self.probe = None     # 그것을 재는 ffprobe
         self.pos = 0.0        # 앱이 알려준 재생 위치
         self.captioned = 0.0  # 자막을 만든 끝
         self.segments = 0     # 로컬 목록의 조각 수
@@ -120,14 +125,54 @@ class Session:
                     self.pcm_start += extra
 
     def heard(self):
-        """남아 있는 음성의 (시작, 끝)"""
+        """남아 있는 음성의 (시작, 끝). 재생 시각을 알기 전에는 없는 것으로 친다"""
         with self.lock:
-            return self.pcm_start / BYTES, (self.pcm_start + len(self.pcm)) / BYTES
+            if self.lead is None:
+                return 0.0, 0.0
+            return max(0, self.pcm_start) / BYTES, max(0, self.pcm_start + len(self.pcm)) / BYTES
 
     def audio(self, start, end):
         with self.lock:
             a, b = (int(t * ras.RATE) * 2 - self.pcm_start for t in (start, end))
             return bytes(self.pcm[max(0, a):b])
+
+    def start_probe(self):
+        """첫 조각의 시작 시각을 잰다. 막힐 수 있어 결과는 따로 기다린다 (SYN)"""
+        try:
+            self.probe = subprocess.Popen([FFPROBE, "-v", "error", "-show_entries", "format=start_time",
+                                           "-of", "csv=p=0", str(self.folder / "s00000.ts")],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL)
+        except OSError:
+            return self.align(b"")
+        threading.Thread(target=self.wait_probe, daemon=True).start()
+
+    def wait_probe(self):
+        try:
+            out = self.probe.communicate(timeout=PROBE)[0]
+        except subprocess.TimeoutExpired:
+            self.probe.kill()
+            out = self.probe.communicate()[0]
+        self.align(out if self.probe.returncode == 0 else b"")
+
+    def align(self, start_time):
+        """음성의 시각을 재생 시각에 맞춘다.
+
+        방송을 중간부터 받으면 ffmpeg가 시작 시각을 실제 첫 영상보다 앞선 값으로 잡을 때가 있다. 조각은 첫 영상부터
+        시작하지만 PCM은 그 차이만큼 앞이 무음으로 채워진다. 값은 연결할 때마다 다르다.
+        """
+        try:
+            lead = float(start_time) - MUX_DELAY
+        except ValueError:
+            lead = math.nan
+        if not -1 < lead <= 60:
+            ras.log("세션", self.number, "자막 시각의 어긋남을 재지 못함")
+            lead = 0.0
+        elif lead >= 0.5:
+            ras.log("세션", self.number, f"자막 시각을 {lead:.1f}초 당김")
+        with self.lock:
+            self.lead = max(0.0, lead)
+            self.pcm_start -= int(self.lead * ras.RATE) * 2
 
     def length(self):
         """로컬 목록에 있는 영상 길이. 목록이 바뀐 시각도 적어 둔다"""
@@ -136,6 +181,8 @@ class Session:
             text = self.playlist.read_text("utf-8")
         except OSError:
             return 0.0
+        if self.stamp is None:
+            self.start_probe()
         if stamp != self.stamp:
             self.stamp, self.changed = stamp, time.monotonic()
         lengths = re.findall(r"^#EXTINF:([\d.]+)", text, re.M)
@@ -176,6 +223,8 @@ class Session:
 
     def drop(self):
         self.stop()
+        if self.probe:
+            self.probe.kill()
         shutil.rmtree(self.folder, ignore_errors=True)
 
 

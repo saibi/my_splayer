@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: MIT
 """엔진 자체 검증. 네트워크와 모델 없이 가짜 ffmpeg와 가짜 모델로 확인한다. 실행: python3 -m unittest"""
 
+import array
+import functools
+import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,7 +47,10 @@ for i in range(total):
     (playlist.parent / f"s{i:05d}.ts").write_bytes(b"x")
     text += f"#EXTINF:{seconds}.0,\ns{i:05d}.ts\n"
     playlist.write_text(text)
-    sys.stdout.buffer.write(bytes(32000 * seconds)); sys.stdout.flush()
+    sound = bytes(32000 * seconds)
+    if "tone" in url and i == 1:  # 14.08초부터 2초 동안만 소리가 난다
+        sound = bytes(int(4.08 * 16000) * 2) + b"\1" * 64000 + bytes(int(3.92 * 16000) * 2)
+    sys.stdout.buffer.write(sound); sys.stdout.flush()
 if "once" in url and n == 1:
     sys.exit(1)
 if "short" in url:
@@ -107,6 +114,7 @@ class EngineTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
+        self.probe("echo 1.4")
         for name, value in (("FFMPEG", script(self.work / "ffmpeg", FAKE)), ("RETRY", (0.05, 0.05, 0.05))):
             self.patch(live, name, value)
         self.patch(ras, "LOG_FILE", open(self.work / "log", "w"))
@@ -123,6 +131,13 @@ class EngineTest(unittest.TestCase):
         old = getattr(target, name)
         setattr(target, name, value)
         self.addCleanup(setattr, target, name, old)
+
+    def probe(self, line):
+        """첫 조각의 시작 시각을 재는 ffprobe 대신 실행할 것. 1.4이면 어긋남이 없다"""
+        path = self.work / "ffprobe"
+        path.write_text(f"#!/bin/sh\necho $$ >> {self.work}/probes\n{line}\n")
+        path.chmod(0o755)
+        self.patch(live, "FFPROBE", str(path))
 
     def finish(self):
         self.engine.commands.put(None)
@@ -285,6 +300,13 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(numbers, [1, 4])  # 재생 중인 것과 마지막으로 알린 것
         self.assertEqual(len(list((self.work / "hls").iterdir())), 2)
 
+    def test_session_app_moved_to_is_kept(self):
+        self.do("open", id=1, url="http://example.com/short", buffer=30)
+        self.got("ready", 2)
+        self.do("pos", session=2, t=0)  # 앱은 넘어가자마자 알린다
+        self.got("error")
+        self.assertEqual([s.number for s in self.engine.sessions], [2, 4])
+
     def test_credentials_stay_out_of_log_and_messages(self):
         self.do("open", id=1, url="http://user:FAKEPASS@example.com/fail?token=FAKETOKEN", buffer=30)
         self.got("error")
@@ -339,6 +361,64 @@ class EngineTest(unittest.TestCase):
         self.do("captions", on=False)
         wait(lambda: "stop" in self.servers.log)
         self.assertIsNone(self.engine.job)
+
+    def test_captions_move_to_player_clock(self):
+        self.fake_models()
+
+        def find_speech(servers, pcm, limit):
+            self.windows.append(len(pcm) / live.BYTES)
+            return [(pcm.index(1) / live.BYTES, (pcm.rindex(1) + 1) / live.BYTES)]
+        self.patch(live.LiveJob, "find_speech", staticmethod(find_speech))
+        self.probe(f"while [ ! -e {self.work}/go ]; do sleep 0.05; done; echo 7.48")  # 6.08초 어긋남
+        self.do("captions", on=True)
+        self.do("open", id=1, url="http://example.com/tone", buffer=30)
+        self.got("ready")
+        time.sleep(0.7)
+        self.assertFalse(self.windows)  # 재기 전에는 만들지 않는다
+        (self.work / "go").touch()
+        cue = self.got("cue")
+        self.assertAlmostEqual(cue["start"], 8.0, 2)  # PCM에서는 14.08초
+        self.assertAlmostEqual(cue["end"], 10.0, 2)
+        self.assertAlmostEqual(self.windows[0], 30.0, 2)
+        session = self.engine.sessions[0]
+        wait(lambda: abs(session.heard()[1] - 33.92) < 0.01)
+        self.assertEqual(session.heard()[0], 0.0)
+        self.assertEqual(len(session.audio(0, 40)), len(session.pcm) - int(6.08 * ras.RATE) * 2)
+        self.assertIn("6.1초 당김", (self.work / "log").read_text())
+
+    def test_buffer_leaves_out_the_shift(self):
+        self.fake_models()
+        self.probe("echo 7.48")
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        self.do("pos", session=1, t=4.0)
+        wait(lambda: {"type": "ahead", "session": 1, "have": 29} in self.sent)
+        self.do("captions", on=True)
+        fill = self.got("fill")
+        self.assertEqual((fill["have"], fill["need"]), (29, 30))
+
+    def test_captions_come_when_probe_fails(self):
+        self.fake_models()
+        self.patch(live, "PROBE", 0.3)
+        self.do("captions", on=True)
+        for i, line in enumerate(("exit 1", "echo 7.48; exit 1", "echo 7.48; exec sleep 60", r"printf '\377'", "echo N/A", "echo nan", "echo 90", "echo 0.2", "exec sleep 60"), 1):
+            with self.subTest(line):
+                self.probe(line)
+                self.do("open", id=i, url="http://example.com/ok", buffer=30)
+                cue = wait(lambda: [m for m in list(self.sent) if m["type"] == "cue" and m["session"] == i])[0]
+                self.assertEqual(cue["start"], 1.0)
+                self.assertEqual((self.work / "log").read_text().count("재지 못함"), i)
+
+    def test_stuck_probe_does_not_block(self):
+        self.probe("exec sleep 60")
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        pid = int(wait(lambda: (self.work / "probes").exists() and (self.work / "probes").read_text()))
+        began = time.monotonic()
+        self.do("open", id=2, url="http://example.com/ok", buffer=30)
+        self.assertEqual(self.got("ready", 2)["id"], 2)
+        self.assertLess(time.monotonic() - began, 2)
+        wait(lambda: not running(pid), 1)
 
     def test_captions_skip_to_playhead_when_behind(self):
         self.fake_models()
@@ -424,17 +504,60 @@ class ServersTest(unittest.TestCase):
             self.assertEqual(servers.procs, {})
 
 
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg가 없음")
+class ClockTest(unittest.TestCase):
+    def test_caption_clock_matches_player_clock(self):
+        """방송을 중간부터 받으면 ffmpeg가 PCM 앞에만 무음을 채운다. 실제 ffmpeg로 재현한다"""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source, work = Path(temp.name, "source"), Path(temp.name, "work")
+        source.mkdir()
+        work.mkdir()
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=s=160x90:r=25:d=20",
+                        "-f", "lavfi", "-i", "aevalsrc='0.5*sin(3000*t)*between(t,13,14)':s=48000:d=20",
+                        "-c:v", "mpeg2video", "-g", "50", "-c:a", "aac", "-f", "hls", "-hls_time", "2",
+                        "-hls_list_size", "0", str(source / "a.m3u8")], check=True)
+        text = (source / "a.m3u8").read_text()
+        (source / "a.m3u8").write_text(text.replace("#EXT-X-ENDLIST\n", ""))  # 아직 끝나지 않은 방송
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        session = live.Session(1, f"http://127.0.0.1:{server.server_port}/a.m3u8", 30, (), work)
+        self.addCleanup(session.drop)
+        # 조각 5개 가운데 마지막은 ffmpeg가 다음 것을 기다리느라 닫지 않는다
+        wait(lambda: session.length() >= 6 and session.heard()[1] >= 6, 20)
+
+        def first_sound(pcm):
+            samples = array.array("h", pcm[:len(pcm) // 2 * 2])
+            return next(i for i, v in enumerate(samples) if abs(v) > 1000) / ras.RATE
+        names = "|".join(str(session.folder / f"s{i:05d}.ts") for i in range(3))
+        played = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", "concat:" + names, "-vn", "-af",
+                                 "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(ras.RATE), "-f", "s16le", "-"],
+                                check=True, capture_output=True).stdout
+        self.assertAlmostEqual(first_sound(session.audio(0, 30)), first_sound(played), delta=0.2)
+
+
 class ProcessTest(unittest.TestCase):
     def test_stdin_close_ends_children_within_five_seconds(self):
+        """자막 서버가 떠 있고, 바꾼 채널의 측정이 막혀 있을 때도"""
         with tempfile.TemporaryDirectory() as home:
             home = Path(home)
             (home / "Library/Logs").mkdir(parents=True)
             work = home / "Library/Caches/my_splayer/work"
+            (home / "ffprobe").write_text(f"#!/bin/sh\n[ -e '{home}/server.pid' ] || exec echo 1.4\n"
+                                          f"echo $$ > '{home}/probe.pid'\nexec sleep 60\n")
+            (home / "ffprobe").chmod(0o755)
             code = f"""
 import sys
 sys.path.insert(0, {str(ROOT / "engine")!r})
 import live, ras_engine as ras
 live.FFMPEG = {script(home / "ffmpeg", FAKE)!r}
+live.FFPROBE = {str(home / "ffprobe")!r}
 live.LiveServers.FIRST = {{"whisper": ([{script(home / "server", FAKE_SERVER)!r}], "/")}}
 ras.check_requirements = lambda: None
 live.LiveJob.find_speech = staticmethod(lambda *args: [])
@@ -442,11 +565,14 @@ live.main()
 """
             proc = subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, env={"HOME": str(home)})
-            proc.stdin.write(b'{"cmd":"captions","on":true}\n'
-                             b'{"cmd":"open","id":1,"url":"http://example.com/ok","buffer":10}\n')
-            proc.stdin.flush()
-            pids = [int(wait(lambda: path.exists() and path.read_text(), 10))
-                    for path in (work / "ffmpeg.pid", home / "server.pid")]
+            proc.stdin.write(b'{"cmd":"captions","on":true}\n')
+            pids = []
+            for number, name in ((1, "server"), (2, "probe")):
+                proc.stdin.write(b'{"cmd":"open","id":%d,"url":"http://example.com/ok","buffer":10}\n' % number)
+                proc.stdin.flush()
+                path = home / f"{name}.pid"
+                pids.append(int(wait(lambda: path.exists() and path.read_text(), 10)))
+            pids.append(int((work / "ffmpeg.pid").read_text()))
             self.assertTrue(all(map(running, pids)))
             proc.stdin.close()
             self.assertEqual(proc.wait(5), 0)
