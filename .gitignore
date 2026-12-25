@@ -1,1 +1,6 @@
 .worktree/
+.DS_Store
+__pycache__/
+build/
+*.m3u
+*.m3u8

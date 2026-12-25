@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Youngmin Kim
+# SPDX-License-Identifier: MIT
+"""실시간 방송(HLS)을 받아 로컬에서 늦게 재생할 수 있게 내주고, 한국어 자막을 만든다 (LCP).
+
+앱이 실행한다. 표준 입력으로 명령을, 표준 출력으로 결과를 한 줄에 JSON 하나씩 주고받는다.
+표준 입력이 닫히면 모두 정리하고 끝난다. 시각은 세션(ffmpeg 실행 한 번) 시작 기준 초다.
+"""
+
+import collections
+import functools
+import http.server
+import json
+import math
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+from pathlib import Path
+
+import ras_engine as ras
+
+FFMPEG = "ffmpeg"
+CACHE = ras.HOME / "Library/Caches/my_splayer"
+LOG = ras.HOME / "Library/Logs/my_splayer.log"
+MIN_BUFFER, MAX_BUFFER = 10, 90
+RETRY = (1.0, 2.0, 5.0)     # 이어서 실패할 때 다시 여는 간격(초). 다 쓰면 포기한다
+STEADY = 60.0               # 이만큼 받았으면 연결이 안정된 것으로 보고 실패 횟수를 잊는다
+STALL = 30.0                # 새 조각이 이만큼 없으면 끊긴 것으로 본다. 21초짜리 조각을 쓰는 방송이 있다
+FIRST_SEGMENT = 45.0        # 화질이 여러 개인 방송은 첫 조각까지 20초 넘게 걸린다
+PCM_KEEP = 300.0            # 메모리에 둘 음성 길이(초)
+BYTES = ras.RATE * 2        # 음성 1초의 바이트 수
+
+WINDOW, MAX_WINDOW = 12.0, 30.0   # 음성이 이만큼 모이면 자막을 만든다
+URGENT, URGENT_WINDOW = 8.0, 3.0  # 자막이 재생보다 이만큼도 앞서지 못하면 조금만 모여도 만든다
+CLIP = 8                          # Whisper에 한 번에 넣을 최대 길이. 길면 문장 가운데에서 창이 끝난다
+KEEP_CUES = 50
+
+Window = collections.namedtuple("Window", "session start pcm last")
+
+
+def command(url, need, folder):
+    """영상은 그대로 복사해 로컬 HLS로, 음성은 16kHz PCM으로 표준 출력에 내보낸다"""
+    # 방송사가 보관한 분량이 길면 앞에서부터 받아 버퍼를 빨리 채운다. 너무 앞이면 로컬 목록에서 밀려난다
+    back = max(3, math.ceil(need / 8) + 1)
+    return [FFMPEG, "-v", "warning", "-nostdin", "-protocol_whitelist", "http,https,tcp,tls,crypto",
+            "-rw_timeout", "15000000", "-live_start_index", str(-back), "-i", url,
+            # -map이 없으면 ffmpeg가 가장 큰 화질을 고른다
+            "-sn", "-dn", "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "120",
+            "-hls_flags", "delete_segments+independent_segments",
+            "-hls_segment_filename", str(folder / "s%05d.ts"), str(folder / "live.m3u8"),
+            "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0:min_hard_comp=0.02",
+            "-ac", "1", "-ar", str(ras.RATE), "-f", "s16le", "pipe:1"]
+
+
+class Session:
+    """ffmpeg 실행 한 번. 받은 조각과 음성을 갖고 있는다"""
+
+    def __init__(self, number, url, need, root):
+        self.number = number
+        self.folder = root / secrets.token_hex(8)  # 다른 프로그램이 주소를 짐작하지 못하게
+        self.folder.mkdir()
+        self.playlist = self.folder / "live.m3u8"
+        self.lock = threading.Lock()
+        self.pcm, self.pcm_start = bytearray(), 0  # 남아 있는 음성과 그 앞에 버린 바이트 수
+        self.pos = 0.0        # 앱이 알려준 재생 위치
+        self.captioned = 0.0  # 자막을 만든 끝
+        self.ready = self.ended = False
+        self.changed, self.stamp = time.monotonic(), None
+        self.started = self.changed
+        self.errors = collections.deque(maxlen=20)  # ffmpeg가 남긴 마지막 줄들
+        self.proc = subprocess.Popen(command(url, need, self.folder), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.readers = [threading.Thread(target=work, daemon=True) for work in (self.read, self.read_errors)]
+        for reader in self.readers:
+            reader.start()
+
+    def read_errors(self):
+        while line := self.proc.stderr.readline(4000):
+            self.errors.append(line.decode("utf-8", "replace"))
+
+    def read(self):
+        while data := self.proc.stdout.read1(65536):
+            with self.lock:
+                self.pcm += data
+                extra = len(self.pcm) - int(PCM_KEEP * 1.1) * BYTES
+                if extra > 0:
+                    extra = len(self.pcm) - int(PCM_KEEP) * BYTES
+                    del self.pcm[:extra]
+                    self.pcm_start += extra
+
+    def heard(self):
+        """남아 있는 음성의 (시작, 끝)"""
+        with self.lock:
+            return self.pcm_start / BYTES, (self.pcm_start + len(self.pcm)) / BYTES
+
+    def audio(self, start, end):
+        with self.lock:
+            a, b = (int(t * ras.RATE) * 2 - self.pcm_start for t in (start, end))
+            return bytes(self.pcm[max(0, a):b])
+
+    def length(self):
+        """로컬 목록에 있는 영상 길이. 목록이 바뀐 시각도 적어 둔다"""
+        try:
+            stamp = self.playlist.stat().st_mtime_ns
+            text = self.playlist.read_text("utf-8")
+        except OSError:
+            return 0.0
+        if stamp != self.stamp:
+            self.stamp, self.changed = stamp, time.monotonic()
+        return sum(float(x) for x in re.findall(r"^#EXTINF:([\d.]+)", text, re.M))
+
+    def alive(self):
+        limit = STALL if self.stamp else FIRST_SEGMENT
+        return self.proc.poll() is None and time.monotonic() - self.changed < limit
+
+    def stop(self):
+        """받기를 끝낸다. 이미 받은 것은 끝까지 재생할 수 있게 목록을 닫는다"""
+        if self.ended:
+            return
+        self.proc.kill()  # ffmpeg는 네트워크를 읽는 동안 SIGTERM에 3초 넘게 답하지 않는다
+        self.proc.wait()
+        for reader, stream in zip(self.readers, (self.proc.stdout, self.proc.stderr)):
+            reader.join(3)
+            stream.close()
+        try:
+            text = self.playlist.read_text("utf-8")
+            if "#EXT-X-ENDLIST" not in text:  # 스스로 끝난 ffmpeg는 이미 썼다
+                ras.write_atomic(self.playlist, text + "#EXT-X-ENDLIST\n")
+        except OSError:
+            pass
+        self.ended = True
+
+    def reason(self):
+        """연결에 실패한 이유. 주소에는 인증 정보가 있을 수 있어 뺀다"""
+        for line in self.errors:
+            if re.search(r"HTTP error|Server returned|rror opening|timed out", line):
+                return re.sub(r"https?://\S+", "", re.sub(r"^\[.*?\] ", "", ras.clean(line)))[:120].strip()
+        return ""
+
+    def drop(self):
+        self.stop()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+class LiveServers(ras.Servers):
+    """번역할 대사가 처음 나올 때 llama-server를 띄운다. 한국어 방송이면 메모리를 약 5GB 덜 쓴다"""
+
+    FIRST = {"whisper": ras.Servers.COMMANDS["whisper"]}
+
+    def __init__(self, work, lock_file, status):
+        super().__init__(work, lock_file)
+        self.status = status
+        self.COMMANDS = self.FIRST
+
+    def open(self):
+        """stop(close=True)로 막아 둔 서버 시작을 다시 허용한다"""
+        self.COMMANDS = self.FIRST
+        self.closed = False
+
+    def chat(self, body, moved):
+        if "llama" not in self.COMMANDS:
+            self.status("번역 모델 준비 중")
+            self.COMMANDS = ras.Servers.COMMANDS
+            self.ensure()
+            self.status("")
+        return super().chat(body, moved)
+
+    def stop(self, close=False):
+        super().stop(close)
+        self.COMMANDS = self.FIRST
+
+
+class LiveJob(ras.Job):
+    """채널 하나의 자막 작업. ras.Job에서 음성 찾기, 인식, 번역만 쓴다 (파일과 캐시는 쓰지 않는다)"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cues, self.languages = [], {}
+        self.cancelled = False
+        self.failures = 0  # 이어서 실패한 횟수
+
+    def must(self, servers, func, *args):
+        """두 번 시도해도 안 되면 그 부분을 건너뛰고, 그런 일이 이어지면 오류로 끝낸다"""
+        result = self.attempt(servers, func, *args)
+        self.failures = self.failures + 1 if result is None else 0
+        if self.failures >= 2:
+            raise ras.Fatal("자막 만들기가 이어서 실패")
+        return result or []
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t"}
+
+    def list_directory(self, path):
+        self.send_error(404)
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # 재생을 바꾸면 앱이 연결을 끊는다
+
+
+class Engine:
+    def __init__(self, work, servers, send):
+        self.root = work / "hls"
+        self.root.mkdir()
+        self.servers, self.send = servers, send
+        self.commands = queue.Queue()  # 표준 입력에서 읽은 명령. None이면 끝낸다
+        self.channel = None            # 받고 있는 (번호, 주소, 버퍼 길이)
+        self.sessions = []             # 오래된 것부터. 다시 연결하면 앞의 것을 다 재생할 때까지 함께 둔다
+        self.count = self.failures = 0
+        self.retry_at = None
+        self.next_report = 0.0
+        self.captions = self.closed = False
+        self.job = None
+        self.wake = threading.Event()
+        self.http = Server(("127.0.0.1", 0), functools.partial(Handler, directory=str(self.root)))
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.worker = threading.Thread(target=self.caption_loop, daemon=True)
+        self.worker.start()
+
+    # --- 주 스레드: 명령과 받기 ---
+    def run(self):
+        while True:
+            try:
+                message = self.commands.get(timeout=0.25)
+                if message is None:
+                    return
+                self.handle(message)
+            except queue.Empty:
+                pass
+            self.tick()
+
+    def handle(self, message):
+        kind = message.get("cmd")
+        if kind == "open":
+            self.open(message["id"], str(message["url"]), float(message["buffer"]))
+        elif kind == "close":
+            self.close_sessions()
+            self.reset_job()
+        elif kind == "captions":
+            self.set_captions(bool(message["on"]))
+        elif kind == "pos":
+            self.moved(message["session"], float(message["t"]))
+        elif kind == "log":
+            ras.log("앱:", ras.clean(str(message["text"])))
+
+    def open(self, number, url, need):
+        self.close_sessions()
+        if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+            return self.send("error", id=number, text="http나 https 주소만 열 수 있습니다")
+        self.channel = (number, url, min(max(need, MIN_BUFFER), MAX_BUFFER))
+        self.failures = 0
+        self.reset_job()
+        self.start()
+
+    def close_sessions(self):
+        self.channel = self.retry_at = None
+        sessions, self.sessions = self.sessions, []
+        for session in sessions:
+            session.drop()
+
+    def start(self):
+        number, url, need = self.channel
+        self.count += 1
+        try:
+            self.sessions = [*self.sessions, Session(self.count, url, need, self.root)]
+        except OSError as exc:
+            ras.log("ffmpeg를 실행하지 못함", exc)
+            self.channel = None
+            return self.send("error", id=number, text="ffmpeg를 실행할 수 없습니다 (brew install ffmpeg)")
+        ras.log("세션", self.count, "시작", urllib.parse.urlsplit(url).hostname)  # 주소에 인증 정보가 있을 수 있다
+
+    def tick(self):
+        if not self.channel:
+            return
+        number, _, need = self.channel
+        now = time.monotonic()
+        if self.retry_at is not None:
+            if now >= self.retry_at:
+                self.retry_at = None
+                self.start()
+            return
+        session = self.sessions[-1]
+        have = session.length()
+        if now - session.started > STEADY:
+            self.failures = 0
+        if not session.ready:
+            if have >= need:
+                session.ready = True
+                # 재생 중인 것과 다음에 넘어갈 것만 둔다. 방송이 자꾸 끊기면 쓰지 않을 세션이 쌓인다
+                for old in self.sessions[1:-1]:
+                    old.drop()
+                self.sessions = [*self.sessions[:-1][:1], session]
+                url = f"http://127.0.0.1:{self.http.server_port}/{session.folder.name}/live.m3u8"
+                self.send("ready", id=number, session=session.number, url=url)
+                ras.log("세션", session.number, f"준비됨, {have:.1f}초")
+            elif now >= self.next_report:
+                self.next_report = now + 1
+                self.send("buffering", id=number, have=int(have), need=int(need))
+        if not session.alive():
+            self.reconnect(session)
+
+    def reconnect(self, session):
+        number = self.channel[0]
+        code = session.proc.poll()
+        session.stop()
+        reason = session.reason()
+        ras.log("세션", session.number, "끊김, 종료 코드", code, reason)
+        if not session.ready:
+            self.sessions = self.sessions[:-1]
+            session.drop()
+        if self.failures >= len(RETRY):
+            self.channel = None
+            return self.send("error", id=number, text="방송에 연결할 수 없습니다" + (f": {reason}" if reason else ""))
+        self.retry_at = time.monotonic() + RETRY[self.failures]
+        self.failures += 1
+
+    def moved(self, number, pos):
+        """재생 위치를 적고, 다 재생한 앞 세션을 지운다"""
+        for session in self.sessions:
+            if session.number == number:
+                session.pos = pos
+                old = [s for s in self.sessions if s.number < number]
+                self.sessions = [s for s in self.sessions if s.number >= number]
+                for s in old:
+                    s.drop()
+                return
+
+    # --- 자막 켜고 끄기 (주 스레드) ---
+    def set_captions(self, on):
+        if on:
+            try:
+                ras.check_requirements()
+            except ras.Fatal as exc:
+                return self.send("status", text=f"{exc} (my_vp의 setup.sh로 설치)")
+            self.servers.open()
+        self.captions = on
+        self.reset_job()
+        if not on:
+            # close로 막아 두지 않으면, 막 취소한 작업이 서버를 다시 띄울 수 있다
+            self.servers.stop(close=True)
+            self.send("status", text="")
+
+    def reset_job(self):
+        if self.job:
+            self.job.cancelled = True
+        self.servers.restarts = 0
+        self.job = LiveJob() if self.captions else None
+        self.wake.set()
+
+    # --- 자막 스레드 ---
+    def caption_loop(self):
+        while not self.closed:
+            job = self.job
+            window = self.next_window() if job else None
+            if window is None:
+                self.wake.wait(0.3)
+                self.wake.clear()
+                continue
+            try:
+                if not self.servers.procs:
+                    self.send("status", text="자막 모델 준비 중")
+                self.servers.ensure()
+                self.send("status", text="")
+                self.caption(job, window)
+            except ras.Moved:
+                pass
+            except Exception as exc:
+                if job.cancelled or self.closed:
+                    continue
+                # 자막이 실패해도 재생은 계속한다. 껐다 켜거나 채널을 바꾸면 다시 시도한다
+                ras.log(str(exc) if isinstance(exc, ras.Fatal) else traceback.format_exc())
+                self.send("status", text="자막을 만들 수 없습니다 (~/Library/Logs/my_splayer.log)")
+                job.cancelled = True
+                if self.job is job:
+                    self.job = None
+                    self.servers.stop()
+
+    def next_window(self):
+        """다음에 자막을 만들 음성. 아직 모으는 중이면 None"""
+        for session in self.sessions:
+            ended = session.ended  # 먼저 읽어야 마지막 음성을 놓치지 않는다
+            first, end = session.heard()
+            start = max(session.captioned, session.pos, first)  # 뒤처졌으면 재생 위치로 건너뛴다
+            have = end - start
+            if ended and have < 0.3:
+                continue
+            urgent = session.ready and start - session.pos < URGENT
+            if not ended and have < (URGENT_WINDOW if urgent else WINDOW):
+                return None
+            stop = min(end, start + MAX_WINDOW)
+            return Window(session, start, session.audio(start, stop), ended and stop == end)
+        return None
+
+    def caption(self, job, window):
+        session, start, pcm, last = window
+        length = len(pcm) / BYTES
+        clips = job.must(self.servers, job.find_speech, self.servers, pcm, CLIP)
+        clips, end = ras.hold_last(clips, length, at_gap_end=last)
+        for a, b in clips:
+            if session.pos > start + b:
+                continue
+            cues = job.must(self.servers, job.recognize, self.servers, pcm, start, a, b, lambda: job.cancelled)
+            if job.cancelled:
+                return
+            job.cues = [*job.cues, *cues][-KEEP_CUES:]
+            for cue in cues:
+                self.send("cue", session=session.number, start=cue.start, end=cue.end, text=cue.ko)
+            if cues:
+                ras.log(f"자막이 재생보다 {cues[0].start - session.pos:.1f}초 앞섬")
+        session.captioned = start + end
+
+    def close(self):
+        self.closed = True
+        if self.job:
+            self.job.cancelled = True
+        self.wake.set()
+        self.servers.stop(close=True)
+        self.close_sessions()
+        self.http.shutdown()
+        self.http.server_close()
+        self.worker.join(5)
+
+
+def sender(out):
+    lock = threading.Lock()
+
+    def send(kind, **fields):
+        with lock:
+            try:
+                out.write(json.dumps({"type": kind, **fields}, ensure_ascii=False) + "\n")
+                out.flush()
+            except (OSError, ValueError):  # 앱이 먼저 끝남. 표준 입력도 곧 닫힌다
+                pass
+    return send
+
+
+def read_commands(stream, commands):
+    for line in stream:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict):
+            commands.put(message)
+    commands.put(None)
+
+
+def main():
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin"  # 앱은 셸의 PATH를 받지 못한다
+    signal.signal(signal.SIGTERM, ras.stop_by_signal)
+    for stream in (sys.stdin, sys.stdout):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    send = sender(sys.stdout)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    ras.CACHE = CACHE  # take_lock이 쓴다
+    engine = work = None
+    try:
+        lock_file = ras.take_lock()
+        ras.LOG_FILE = open(LOG, "w", encoding="utf-8")
+        work = CACHE / "work"  # 잠금이 있으므로 하나뿐이다. 강제 종료로 남은 것도 여기서 치운다
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(mode=0o700)
+        ras.kill_leftovers(lock_file)
+        engine = Engine(work, LiveServers(work, lock_file, lambda text: send("status", text=text)), send)
+        threading.Thread(target=read_commands, args=(sys.stdin, engine.commands), daemon=True).start()
+        engine.run()
+    except ras.Fatal:
+        send("error", text="my_splayer가 이미 실행 중입니다")
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if engine:
+            engine.close()
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

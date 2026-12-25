@@ -1,10 +1,9 @@
 # 에이전트 지침
 
 ## 프로젝트
-(`(미정)`은 첫 `m_plan`이 요청과 코드를 보고 채운다)
-- 소개: (미정)
-- 자체 검증과 빌드 명령: (미정)
-- 버전 파일: (미정)
+- 소개: HLS 실시간 방송을 버퍼를 두고 끊김 없이 보고, 한국어 자막을 띄우는 가벼운 macOS 앱. 앱은 Swift(`app/`), 받기와 자막은 Python 표준 라이브러리(`engine/`). 인식/번역 코드(`engine/ras_engine.py`)는 https://github.com/saibi/my_vp 의 `ras.iinaplugin/engine.py`(커밋 `8b18e74`)를 그대로 복사한 것이다. 여기서 고치지 말고, 다시 복사하면 이 커밋 번호도 고친다.
+- 자체 검증과 빌드 명령: `python3 -m unittest` (네트워크와 모델 없이), `./build.sh`, `build/my_splayer.app/Contents/MacOS/my_splayer --self-check`. 재생이나 자막을 바꿨으면 실제 방송으로도 확인한다.
+- 버전 파일: 루트의 `VERSION` (`build.sh`가 `Info.plist`에 넣는다)
 
 ## 소통
 - 한국어 존댓말로 답한다.

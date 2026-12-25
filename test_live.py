@@ -1,0 +1,359 @@
+# Copyright (c) 2026 Youngmin Kim
+# SPDX-License-Identifier: MIT
+"""엔진 자체 검증. 네트워크와 모델 없이 가짜 ffmpeg와 가짜 모델로 확인한다. 실행: python3 -m unittest"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT / "engine"))
+sys.dont_write_bytecode = True
+import live  # noqa: E402
+import ras_engine as ras  # noqa: E402
+
+# 주소에 적힌 대로 행동한다. 조각 하나는 10초이고 음성도 같은 길이를 내보낸다
+FAKE = r'''#!%s
+import os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+url = args[args.index("-i") + 1]
+playlist = Path(next(a for a in args if a.endswith(".m3u8") and "://" not in a))
+count = playlist.parent.parent.parent / "count"
+n = int(count.read_text()) + 1 if count.exists() else 1
+count.write_text(str(n))
+(count.parent / "ffmpeg.pid").write_text(str(os.getpid()))
+if "fail" in url:
+    sys.exit(f"[https @ 0x1] HTTP error 502 Bad Gateway {url}")
+text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n"
+for i in range(4):
+    (playlist.parent / f"s{i:05d}.ts").write_bytes(b"x")
+    text += f"#EXTINF:10.0,\ns{i:05d}.ts\n"
+    playlist.write_text(text)
+    sys.stdout.buffer.write(bytes(320000)); sys.stdout.flush()
+if "once" in url and n == 1:
+    sys.exit(1)
+if "short" in url:
+    sys.exit(1)
+time.sleep(60)
+'''
+
+
+# whisper-server 대신 뜨는 것. 준비됐다고만 답한다
+FAKE_SERVER = r'''#!%s
+import http.server, os, sys
+from pathlib import Path
+Path(__file__).with_name("server.pid").write_text(str(os.getpid()))
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Handler).serve_forever()
+'''
+
+
+def script(path, text):
+    path.write_text(text % sys.executable)
+    path.chmod(0o755)
+    return str(path)
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class FakeServers:
+    def __init__(self):
+        self.closed, self.restarts, self.procs, self.log = False, 0, {}, []
+
+    def open(self):
+        self.closed = False
+
+    def ensure(self):
+        self.log.append("ensure")
+
+    def stop(self, close=False):
+        self.log.append("stop")
+        self.closed = self.closed or close
+
+
+def wait(check, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if found := check():
+            return found
+        time.sleep(0.02)
+    raise AssertionError("시간 안에 일어나지 않음")
+
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        for name, value in (("FFMPEG", script(self.work / "ffmpeg", FAKE)), ("RETRY", (0.05, 0.05, 0.05))):
+            self.patch(live, name, value)
+        self.patch(ras, "LOG_FILE", open(self.work / "log", "w"))
+        self.addCleanup(ras.LOG_FILE.close)
+        self.patch(ras, "check_requirements", lambda: None)
+        self.sent = []
+        self.servers = FakeServers()
+        self.engine = live.Engine(self.work, self.servers, lambda kind, **f: self.sent.append({"type": kind, **f}))
+        self.thread = threading.Thread(target=self.engine.run)
+        self.thread.start()
+        self.addCleanup(self.finish)
+
+    def patch(self, target, name, value):
+        old = getattr(target, name)
+        setattr(target, name, value)
+        self.addCleanup(setattr, target, name, old)
+
+    def finish(self):
+        self.engine.commands.put(None)
+        self.thread.join(5)
+        self.engine.close()
+
+    def do(self, cmd, **fields):
+        self.engine.commands.put({"cmd": cmd, **fields})
+
+    def got(self, kind, n=1):
+        """n번째로 받은 kind 메시지를 기다린다"""
+        return wait(lambda: [m for m in list(self.sent) if m["type"] == kind][n - 1:n])[0]
+
+    def assert_404(self, url):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(url)
+        caught.exception.close()
+        self.assertEqual(caught.exception.code, 404)
+
+    def test_open_serves_playlist_without_listing(self):
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        ready = self.got("ready")
+        self.assertEqual((ready["id"], ready["session"]), (1, 1))
+        with urllib.request.urlopen(ready["url"]) as res:
+            self.assertEqual(res.headers["Content-Type"], "application/vnd.apple.mpegurl")
+            self.assertIn(b"s00003.ts", res.read())
+        for path in ("/", "/" + ready["url"].split("/")[3] + "/", "/../count"):
+            self.assert_404("/".join(ready["url"].split("/")[:3]) + path)
+
+    def test_waits_for_requested_buffer(self):
+        self.do("open", id=1, url="http://example.com/ok", buffer=500)  # 90으로 제한된다
+        self.assertEqual(wait(lambda: [m for m in list(self.sent) if m.get("have") == 40])[0]["need"], 90)
+        self.assertFalse([m for m in self.sent if m["type"] == "ready"])
+
+    def test_reconnects_and_keeps_old_session_until_played(self):
+        self.do("open", id=1, url="http://example.com/once", buffer=30)
+        first, second = self.got("ready"), self.got("ready", 2)
+        with urllib.request.urlopen(first["url"]) as res:  # 받은 만큼은 끝까지 재생할 수 있다
+            self.assertIn(b"#EXT-X-ENDLIST", res.read())
+        self.do("pos", session=second["session"], t=0.5)
+        wait(lambda: len(self.engine.sessions) == 1)
+        self.assert_404(first["url"])
+
+    def test_gives_up_after_retries(self):
+        self.do("open", id=7, url="http://example.com/fail", buffer=30)
+        error = self.got("error")
+        self.assertEqual(error["id"], 7)
+        self.assertIn("502", error["text"])
+        self.assertEqual((self.work / "count").read_text(), "4")
+
+    def test_repeatedly_ending_stream_keeps_two_sessions_and_gives_up(self):
+        self.do("open", id=1, url="http://example.com/short", buffer=30)
+        most = 0
+        while not [m for m in list(self.sent) if m["type"] == "error"]:
+            most = max(most, len(self.engine.sessions))
+            time.sleep(0.01)
+        self.assertEqual((self.work / "count").read_text(), "4")
+        self.assertLessEqual(most, 3)  # 재생 중, 대기, 받는 중
+        numbers = [s.number for s in self.engine.sessions]
+        self.assertEqual(numbers, [1, 4])  # 재생 중인 것과 마지막으로 알린 것
+        self.assertEqual(len(list((self.work / "hls").iterdir())), 2)
+
+    def test_credentials_stay_out_of_log_and_messages(self):
+        self.do("open", id=1, url="http://user:FAKEPASS@example.com/fail?token=FAKETOKEN", buffer=30)
+        self.got("error")
+        text = (self.work / "log").read_text() + json.dumps(self.sent)
+        self.assertIn("example.com", text)
+        self.assertNotIn("FAKE", text)
+
+    def test_stalled_download_is_restarted(self):
+        self.patch(live, "STALL", 0.5)
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.assertEqual(self.got("ready", 2)["session"], 2)
+
+    def test_switching_channel_leaves_one_ffmpeg(self):
+        for n in range(1, 4):
+            self.do("open", id=n, url="http://example.com/ok", buffer=10)
+            self.got("ready", n)
+        self.assertEqual(len(self.engine.sessions), 1)
+        self.assertEqual(len(list((self.work / "hls").iterdir())), 1)
+
+    def test_rejects_other_schemes(self):
+        self.do("open", id=1, url="file:///etc/passwd", buffer=30)
+        self.assertIn("http", self.got("error")["text"])
+        self.assertFalse((self.work / "count").exists())
+
+    def fake_models(self, speech=((1.0, 5.0),)):
+        self.windows = []
+
+        def find_speech(servers, pcm, limit):
+            self.windows.append(len(pcm) / live.BYTES)
+            return list(speech)
+
+        def recognize(job, servers, pcm, offset, a, b, moved):
+            return [ras.Cue(offset + a, offset + b, "hello", "안녕")]
+        self.patch(live.LiveJob, "find_speech", staticmethod(find_speech))
+        self.patch(live.LiveJob, "recognize", recognize)
+
+    def test_captions_follow_audio_and_stop(self):
+        self.fake_models()
+        self.do("captions", on=True)
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.assertEqual(self.got("cue"), {"type": "cue", "session": 1, "start": 1.0, "end": 5.0, "text": "안녕"})
+        wait(lambda: self.engine.sessions[0].captioned >= 28)  # 남은 12초 미만은 더 모일 때까지 기다린다
+        self.servers.log.clear()
+        self.do("captions", on=False)
+        wait(lambda: "stop" in self.servers.log)
+        self.assertIsNone(self.engine.job)
+
+    def test_captions_skip_to_playhead_when_behind(self):
+        self.fake_models()
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        self.do("pos", session=1, t=20.0)
+        self.do("captions", on=True)
+        self.assertGreaterEqual(self.got("cue")["start"], 20.0)
+
+    def test_repeated_recognition_failure_is_reported(self):
+        self.fake_models()
+
+        def broken(servers, pcm, limit):
+            raise OSError("VAD 없음")
+        self.patch(live.LiveJob, "find_speech", staticmethod(broken))
+        self.patch(live, "WINDOW", 5.0)
+        self.patch(live, "MAX_WINDOW", 5.0)
+        self.do("captions", on=True)
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        self.do("pos", session=1, t=1.0)
+        wait(lambda: [m for m in list(self.sent) if "만들 수 없습니다" in m.get("text", "")])
+        self.assertIsNone(self.engine.job)
+
+    def test_caption_failure_does_not_stop_playback(self):
+        self.patch(self.servers, "ensure", lambda: (_ for _ in ()).throw(ras.Fatal("모델 없음")))
+        self.do("captions", on=True)
+        self.do("open", id=1, url="http://example.com/ok", buffer=30)
+        self.got("ready")
+        wait(lambda: [m for m in list(self.sent) if "만들 수 없습니다" in m.get("text", "")])
+        self.assertTrue(self.engine.sessions[0].alive())
+
+
+class WindowTest(unittest.TestCase):
+    """next_window가 언제, 어디부터 처리하는지"""
+
+    def window(self, have, pos=0.0, captioned=0.0, ready=True, ended=False):
+        session = type("S", (), {"pos": pos, "captioned": captioned, "ready": ready, "ended": ended,
+                                 "heard": lambda self: (0.0, have), "audio": lambda self, a, b: (a, b)})()
+        found = live.Engine.next_window(type("E", (), {"sessions": [session]})())
+        return found and (*found.pcm, found.last)
+
+    def test_rules(self):
+        self.assertIsNone(self.window(11, ready=False))
+        self.assertEqual(self.window(12, ready=False), (0.0, 12, False))
+        self.assertEqual(self.window(4), (0.0, 4, False))                      # 급하면 짧아도 처리
+        self.assertIsNone(self.window(24, captioned=20.0))                     # 여유가 있으면 더 모은다
+        self.assertEqual(self.window(100, pos=50.0, captioned=20.0), (50.0, 80.0, False))
+        self.assertEqual(self.window(24, captioned=20.0, ended=True), (20.0, 24, True))
+        self.assertIsNone(self.window(24, captioned=24.0, ended=True))
+
+
+class ServersTest(unittest.TestCase):
+    def test_llama_starts_only_for_translation(self):
+        started = []
+
+        class Servers(live.LiveServers):
+            def ensure(self):
+                started.append(sorted(self.COMMANDS))
+        servers = Servers(Path("/tmp"), None, lambda text: None)
+        self.assertEqual(list(servers.COMMANDS), ["whisper"])
+        real, ras.Servers.chat = ras.Servers.chat, lambda self, body, moved: "{}"
+        self.addCleanup(setattr, ras.Servers, "chat", real)
+        servers.chat({}, lambda: False)
+        servers.chat({}, lambda: False)
+        self.assertEqual(started, [["llama", "whisper"]])
+
+
+    def test_cancelled_job_cannot_restart_servers(self):
+        """자막 스레드가 서버를 띄우기 직전에 자막을 끈 경우"""
+        with tempfile.TemporaryDirectory() as folder, open(Path(folder) / "lock", "a+") as lock:
+            servers = live.LiveServers(Path(folder), lock, lambda text: None)
+            servers.COMMANDS = servers.FIRST = {
+                "whisper": ([script(Path(folder) / "server", FAKE_SERVER)], "/")}
+            servers.stop(close=True)
+            with self.assertRaises(ras.Fatal):
+                servers.ensure()
+            self.assertEqual(servers.procs, {})
+            servers.open()
+            servers.ensure()
+            self.assertIsNone(servers.procs["whisper"].poll())
+            servers.stop(close=True)
+            self.assertEqual(servers.procs, {})
+
+
+class ProcessTest(unittest.TestCase):
+    def test_stdin_close_ends_children_within_five_seconds(self):
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "Library/Logs").mkdir(parents=True)
+            work = home / "Library/Caches/my_splayer/work"
+            code = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "engine")!r})
+import live, ras_engine as ras
+live.FFMPEG = {script(home / "ffmpeg", FAKE)!r}
+live.LiveServers.FIRST = {{"whisper": ([{script(home / "server", FAKE_SERVER)!r}], "/")}}
+ras.check_requirements = lambda: None
+live.LiveJob.find_speech = staticmethod(lambda *args: [])
+live.main()
+"""
+            proc = subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, env={"HOME": str(home)})
+            proc.stdin.write(b'{"cmd":"captions","on":true}\n'
+                             b'{"cmd":"open","id":1,"url":"http://example.com/ok","buffer":10}\n')
+            proc.stdin.flush()
+            pids = [int(wait(lambda: path.exists() and path.read_text(), 10))
+                    for path in (work / "ffmpeg.pid", home / "server.pid")]
+            self.assertTrue(all(map(running, pids)))
+            proc.stdin.close()
+            self.assertEqual(proc.wait(5), 0)
+            proc.stdout.close()
+            self.assertFalse(any(map(running, pids)))
+            self.assertFalse(work.exists())
+
+    def test_exits_when_stdin_closes(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "Library/Logs").mkdir(parents=True)
+            proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "engine/live.py")], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, env={"HOME": home})
+            proc.stdin.write(b'broken\n{"cmd":"open","id":1,"url":"ftp://example.com/","buffer":30}\n')
+            proc.stdin.flush()
+            self.assertEqual(json.loads(proc.stdout.readline())["type"], "error")
+            proc.stdin.close()
+            self.assertEqual(proc.wait(10), 0)
+            proc.stdout.close()
+            self.assertFalse((Path(home) / "Library/Caches/my_splayer/work").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
