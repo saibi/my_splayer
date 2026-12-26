@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,10 +20,12 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT / "engine"))
 sys.dont_write_bytecode = True
+import kbs  # noqa: E402
 import live  # noqa: E402
 import ras_engine as ras  # noqa: E402
 
@@ -83,6 +87,38 @@ def running(pid):
     except ProcessLookupError:
         return False
     return True
+
+
+class FakeKBS:
+    """KBS API인 척하는 서버. 적어 둔 응답을 차례로 주고, 마지막 것은 되풀이한다"""
+
+    def __init__(self, test, *answers):
+        self.answers, self.asked = [a if isinstance(a, bytes) else self.items(*a) for a in answers], []
+        self.moved = ""  # 있으면 이 주소로 옮기라고 답한다
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                self.asked.append(handler.path)
+                handler.send_response(302 if self.moved else 200)
+                if self.moved:
+                    handler.send_header("Location", self.moved)
+                handler.end_headers()
+                try:
+                    handler.wfile.write(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+                except OSError:  # 다 읽지 않고 끊었다
+                    pass
+
+            def log_message(handler, *args):
+                pass
+        server = live.Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}/channel_code/"
+
+    @staticmethod
+    def items(*items):
+        return json.dumps({"channel_item": [{"media_type": kind, "service_url": url} for kind, url in items]}).encode()
 
 
 class FakeServers:
@@ -318,6 +354,37 @@ class EngineTest(unittest.TestCase):
                 text = (self.work / "log").read_text() + json.dumps(self.sent)
                 self.assertIn("example.com", text)
                 self.assertNotIn("FAKE", text)
+
+    def fake_kbs(self, *answers):
+        api = FakeKBS(self, *answers)
+        self.patch(kbs, "API", api.url)
+        return api
+
+    def test_kbs_asks_for_new_address_on_every_connection(self):
+        api = self.fake_kbs(*([("cc", "https://cc.kbs.co.kr/x"), ("preview", "https://pre.kbs.co.kr/x"),
+                               ("tv", f"https://1tv.gscdn.kbs.co.kr/once{n}.m3u8?Signature=FAKETOKEN")] for n in (1, 2)))
+        self.do("open", id=1, url=api.url + "11", buffer=30)
+        self.assertEqual(self.got("ready", 2)["session"], 2)
+        args = (self.work / "args").read_text().split("\n")
+        self.assertEqual(args[args.index("-i") + 1], "https://1tv.gscdn.kbs.co.kr/once2.m3u8?Signature=FAKETOKEN")
+        self.assertEqual(api.asked, ["/channel_code/11"] * 2)
+        # ffmpeg가 된 것이지 ffmpeg를 자식으로 둔 것이 아니다. 그래야 멈추기와 끊김 감지가 그대로다
+        self.assertEqual(int((self.work / "ffmpeg.pid").read_text()), self.engine.sessions[-1].proc.pid)
+        self.assertNotIn("FAKE", (self.work / "log").read_text() + json.dumps(self.sent))
+
+    def test_kbs_failure_is_explained(self):
+        api = self.fake_kbs([])
+        self.do("open", id=1, url=api.url + "none", buffer=30)
+        self.assertEqual(self.got("error")["text"], "방송에 연결할 수 없습니다: KBS 방송 주소를 받지 못했습니다")
+        self.assertEqual(len(api.asked), 4)
+        self.assertFalse((self.work / "count").exists())
+
+    def test_kbs_without_ffmpeg_shows_install_hint_at_once(self):
+        api = self.fake_kbs([("tv", "https://1tv.kbs.co.kr/ok")])
+        self.patch(live, "FFMPEG", str(self.work / "none"))
+        self.do("open", id=1, url=api.url + "11", buffer=30)
+        self.assertIn("brew install ffmpeg", self.got("error")["text"])
+        self.assertEqual((api.asked, self.engine.count), ([], 1))
 
     def test_stalled_download_is_restarted(self):
         self.patch(live, "STALL", 0.5)
@@ -624,6 +691,109 @@ class ClockTest(unittest.TestCase):
                                  "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(ras.RATE), "-f", "s16le", "-"],
                                 check=True, capture_output=True).stdout
         self.assertAlmostEqual(first_sound(session.audio(0, 30)), first_sound(played), delta=0.2)
+
+
+class KBSTest(unittest.TestCase):
+    def run_kbs(self, *answer, command=("/bin/echo",)):
+        api = FakeKBS(self, *answer)
+        return subprocess.run([sys.executable, "-I", "-B", kbs.__file__, *command, "-i", api.url + "11"], capture_output=True)
+
+    def test_picks_video_address(self):
+        for kind, url in (("tv", "https://1tv.gscdn.kbs.co.kr/1tv_3.m3u8?Policy=a_&Signature=b~"),
+                          ("local", "https://local-busan.gscdn.kbs.co.kr/a.m3u8"), ("TV", "https://nvod1.kbs.co.kr/a.m3u8")):
+            result = self.run_kbs([("cc", "https://cc.kbs.co.kr/x"), (None, None), (kind, url), ("tv", "https://b.kbs.co.kr/")])
+            self.assertEqual((result.returncode, result.stdout.decode()), (0, f"-i {url}\n"))
+
+    def test_header_that_looks_like_the_option(self):
+        result = self.run_kbs([("tv", "https://a.kbs.co.kr/x")], command=("/bin/echo", "-referer", "-i"))
+        self.assertEqual(result.stdout, b"-referer -i -i https://a.kbs.co.kr/x\n")
+
+    def test_untrusted_answers_do_not_run_the_command(self):
+        bad = ["http://1tv.kbs.co.kr/x", "https://example.com/x", "https://kbs.co.kr.example.com/x", "https://evilkbs.co.kr/x",
+               "https://example.com/.kbs.co.kr/x", "https://example.com\\@a.kbs.co.kr/x", "https://a:b@a.kbs.co.kr/x",
+               "https://a.kbs.co.kr/x\n", "https://a.kbs.co.kr/x\r\nX: 1", "https://a.kbs.co.kr/\0", "https://a.kbs.co.kr/\u2028",
+               "file:///etc/passwd", "-y", "-", "", None, 1, ["https://a.kbs.co.kr/x"]]
+        answers = [[("tv", url)] for url in bad]
+        answers += [[], [("cc", "https://a.kbs.co.kr/x")], b"", b"<html>", b"[]", b"{}", b"null", b'{"channel_item": [1]}', b"\xff",
+                    b"[" * 200_000, FakeKBS.items(("tv", "https://a.kbs.co.kr/x")) + b" " * kbs.LIMIT]
+        for answer in answers:
+            with self.subTest(str(answer)[:80]):
+                result = self.run_kbs(answer)
+                self.assertEqual((result.returncode, result.stdout, result.stderr.decode()),
+                                 (1, b"", "KBS 방송 주소를 받지 못했습니다\n"))
+
+    def test_broken_items_are_skipped(self):
+        good = {"media_type": "tv", "service_url": "https://a.kbs.co.kr/x"}
+        for broken in (None, 1, "tv", [], {}):
+            result = self.run_kbs(json.dumps({"channel_item": [broken, good]}).encode())
+            self.assertEqual(result.stdout, b"-i https://a.kbs.co.kr/x\n", broken)
+
+    def test_redirects_are_refused(self):
+        """urllib는 옮기기 전에 그 응답을 끝까지 읽어 크기 제한이 듣지 않는다"""
+        good = FakeKBS(self, [("tv", "https://a.kbs.co.kr/x")])
+        api = FakeKBS(self, b" ")
+        api.moved = good.url
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            kbs.resolve(api.url)
+        caught.exception.close()
+        self.assertEqual((len(api.asked), good.asked), (1, []))
+
+    def test_time_limit_covers_every_address(self):
+        """연결이 막힌 채 시간이 다 되면 서버의 다음 IP 주소를 시도하지 않는다"""
+        tried = []
+
+        class Stuck(socket.socket):
+            def connect(self, address):
+                tried.append(address)
+                try:
+                    time.sleep(3)
+                finally:
+                    self.close()
+        found = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)) for port in (1, 2)]
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        with mock.patch.object(socket, "getaddrinfo", lambda *args: found), mock.patch.object(socket, "socket", Stuck), \
+                mock.patch.object(kbs, "TIMEOUT", 1):
+            with self.assertRaises(kbs.TimedOut):
+                kbs.resolve("http://a.example.com/")
+        self.assertEqual(len(tried), 1)
+
+    def test_command_dies_when_engine_is_gone(self):
+        """엔진이 강제로 끝나면 ffmpeg는 음성을 쓰다가 SIGPIPE로 끝난다"""
+        result = self.run_kbs([("tv", "https://a.kbs.co.kr/x")], command=("/bin/sh", "-c", "kill -PIPE $$; echo alive"))
+        self.assertEqual((result.returncode, result.stdout), (-signal.SIGPIPE, b""))
+
+    def test_slow_answer_is_given_up(self):
+        """조금씩 계속 오는 응답도 전체 시간으로 끊는다"""
+        def drip():
+            with server.accept()[0] as client:
+                try:
+                    client.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                    while True:
+                        client.sendall(b" ")
+                        time.sleep(0.1)
+                except OSError:  # 상대가 끊었다
+                    pass
+        with socket.create_server(("127.0.0.1", 0)) as server, mock.patch.object(kbs, "TIMEOUT", 1):
+            thread = threading.Thread(target=drip, daemon=True)
+            thread.start()
+            self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+            began = time.monotonic()
+            with self.assertRaises(kbs.TimedOut):
+                kbs.resolve(f"http://127.0.0.1:{server.getsockname()[1]}/")
+            self.assertLess(time.monotonic() - began, 3)
+            self.assertEqual(signal.alarm(0), 0)
+            thread.join(3)
+
+    def test_only_kbs_addresses_are_resolved(self):
+        folder = Path("/tmp/x")
+        with mock.patch.object(live, "FFMPEG", "/bin/echo"):
+            plain = live.command("https://example.com/x", 30, folder, ["-referer", "r"])
+            self.assertEqual(plain[0], "/bin/echo")
+            for url in (kbs.API.replace(".kr/", ".kr.example.com/") + "11", "https://1tv.gscdn.kbs.co.kr/x", " " + kbs.API):
+                self.assertEqual(live.command(url, 30, folder)[0], "/bin/echo")
+            command = live.command(kbs.API + "11", 30, folder, ["-referer", "r"])
+        self.assertEqual(command[:4], [sys.executable, "-I", "-B", str(ROOT / "engine/kbs.py")])
+        self.assertEqual(command[4:], [kbs.API + "11" if a == "https://example.com/x" else a for a in plain])
 
 
 class ProcessTest(unittest.TestCase):

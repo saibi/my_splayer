@@ -21,7 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SETUP = ROOT / "setup.sh"
-SOURCES = ("setup.sh", "build.sh", "VERSION", "app/main.swift", "app/icon.icns", "engine/live.py", "engine/ras_engine.py")
+SOURCES = ("setup.sh", "build.sh", "VERSION", "app/main.swift", "app/icon.icns", "engine/kbs.py", "engine/live.py",
+           "engine/ras_engine.py")
 sys.path.insert(0, str(ROOT / "engine"))
 sys.dont_write_bytecode = True
 import ras_engine as ras  # noqa: E402
@@ -299,7 +300,14 @@ class Install(Case):
         self.run_setup("install")
         self.assertEqual(self.calls("brew") + self.calls("curl"), [])
         self.assertEqual([p.name for p in self.apps.iterdir()], [self.dest.name])
-        self.assertEqual({p.name for p in (self.dest / "Contents/Resources").rglob("*")}, {"engine", "live.py", "ras_engine.py", "icon.icns"})
+        self.assert_resources()
+
+    def assert_resources(self):
+        """설치한 앱에 엔진 파일이 빠짐없이, 원본 그대로 있고 다른 것은 없다"""
+        folder = self.dest / "Contents/Resources"
+        found = {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        wanted = {name: (ROOT / name).read_bytes() for name in SOURCES if name.startswith("engine/")}
+        self.assertEqual(found, {**wanted, "icon.icns": (ROOT / "app/icon.icns").read_bytes()})
 
     def test_old_tools_are_upgraded(self):
         self.run_setup("install")
@@ -395,6 +403,7 @@ class Install(Case):
             self.run_setup("install", ok=ok, stdin=script)
             self.assertEqual(self.dest.exists(), ok)
             self.assertEqual(bool(self.calls("brew")), ok)
+        self.assert_resources()
         self.assertEqual([p.name for p in self.fake.parent.iterdir() if p.name.startswith("tmp")], [])  # 임시 폴더를 치웠다
 
     def test_cut_script_does_nothing(self):

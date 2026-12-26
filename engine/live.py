@@ -27,6 +27,7 @@ import unicodedata
 import urllib.parse
 from pathlib import Path
 
+import kbs
 import ras_engine as ras
 
 FFMPEG, FFPROBE = "ffmpeg", "ffprobe"
@@ -65,7 +66,12 @@ def command(url, need, folder, headers=()):
     """영상은 그대로 복사해 로컬 HLS로, 음성은 16kHz PCM으로 표준 출력에 내보낸다"""
     # 방송사가 보관한 분량이 길면 앞에서부터 받아 버퍼를 빨리 채운다. 너무 앞이면 로컬 목록에서 밀려난다
     back = max(3, math.ceil(need / 8) + 1)
-    return [FFMPEG, "-v", "warning", "-nostdin", "-protocol_whitelist", "http,https,tcp,tls,crypto",
+    resolver = []
+    if url.startswith(kbs.API):
+        if not shutil.which(FFMPEG):  # 아래의 Python은 실행되므로 여기서 알아야 설치 안내가 바로 나온다
+            raise FileNotFoundError(FFMPEG)
+        resolver = [sys.executable, "-I", "-B", kbs.__file__]
+    return [*resolver, FFMPEG, "-v", "warning", "-nostdin", "-protocol_whitelist", "http,https,tcp,tls,crypto",
             "-rw_timeout", "15000000", *headers, "-live_start_index", str(-back), "-i", url,
             # -map이 없으면 ffmpeg가 가장 큰 화질을 고른다
             "-sn", "-dn", "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "120",
@@ -217,7 +223,7 @@ class Session:
     def reason(self):
         """연결에 실패한 이유. 주소에는 인증 정보가 있을 수 있어 뺀다"""
         for line in self.errors:
-            if re.search(r"HTTP error|Server returned|rror opening|timed out", line):
+            if re.search(r"HTTP error|Server returned|rror opening|timed out|^KBS 방송 주소", line):
                 # 주소에 공백이 있을 수 있어 어디서 끝나는지 모른다. 뒤를 모두 버린다
                 return re.sub(r"(?i)https?:.*", "", re.sub(r"^\[.*?\] ", "", ras.clean(line)))[:120].strip()
         return ""

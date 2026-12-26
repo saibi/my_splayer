@@ -12,7 +12,7 @@ let python = "/opt/homebrew/bin/python3"
 // MARK: - 채널 목록
 
 struct Channel: Identifiable, Hashable {
-    let id: Int
+    var id: Int
     let name: String
     let url: String
     var referrer = "", agent = ""  // 목록에 적힌 추가 헤더. 있어야만 열리는 채널이 있다
@@ -86,6 +86,37 @@ func playlistText(_ channels: [Channel]) -> String {
     }.joined()
 }
 
+/// KBS 온에어의 채널 목록. 뒤에 "/channel_code/<코드>"를 붙이면 채널 하나의 방송 주소를 준다 (KBS)
+let kbsAPI = "https://cfpwwwapi.kbs.co.kr/api/v1/landing/live"
+
+/// kbsAPI의 응답에서 TV와 지역국 1TV를 읽는다. 방송 주소는 곧 만료되므로 채널의 주소는 API 주소다.
+/// 엔진(kbs.py)이 연결할 때마다 방송 주소로 바꾼다
+func parseKBS(_ text: String) -> [Channel] {
+    let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+    let groups = (root?["channel"] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+    let items = groups.flatMap { $0["channel_master"] as? [Any] ?? [] }.compactMap { $0 as? [String: Any] }
+    return numbered(items.compactMap { item in
+        guard let type = item["channel_type"] as? String, let code = item["channel_code"] as? String,
+              let title = item["title"] as? String, type == "TV" || type == "COUNTRY" && code.hasSuffix("_11"),
+              code.range(of: #"\A[A-Za-z0-9_]+\z"#, options: .regularExpression) != nil else { return nil }
+        // U+2028처럼 제어 문자가 아닌 줄바꿈도 없애야 즐겨찾기를 저장할 때 이름이 새 줄을 만들지 않는다
+        let unsafe = CharacterSet.controlCharacters.union(.newlines)
+        let name = String(String.UnicodeScalarView(title.unicodeScalars.filter { !unsafe.contains($0) }))
+            .trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return nil }
+        return Channel(id: 0, name: name.hasPrefix("KBS") ? name : "KBS " + name, url: "\(kbsAPI)/channel_code/\(code)")
+    })
+}
+
+/// 순서대로 id를 다시 매긴다. 한 목록에서 id가 겹치면 다른 채널이 선택된다
+func numbered(_ channels: [Channel]) -> [Channel] {
+    channels.enumerated().map { index, channel in
+        var channel = channel
+        channel.id = index
+        return channel
+    }
+}
+
 /// 없으면 맨 뒤에 넣고 있으면 뺀다. 화면의 목록이 가리키고 있으므로 남은 것의 id는 바꾸지 않는다
 func toggled(_ favorites: [Channel], _ channel: Channel) -> [Channel] {
     let rest = favorites.filter { $0.key != channel.key }
@@ -155,9 +186,9 @@ func download(_ url: URL) async -> Data? {
 }
 
 /// 목록을 받아 saved에 저장한다. 받지 못했거나 채널이 없으면 저장해 둔 마지막 목록을 준다
-func fetchList(_ address: String, saved: URL) async -> [Channel] {
+func fetchList(_ address: String, saved: URL, parse: (String) -> [Channel] = parsePlaylist) async -> [Channel] {
     if let url = URL(string: address), let data = await download(url) {
-        let channels = parsePlaylist(String(decoding: data, as: UTF8.self))
+        let channels = parse(String(decoding: data, as: UTF8.self))
         if !channels.isEmpty {
             try? FileManager.default.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: saved, options: .atomic)
@@ -165,7 +196,7 @@ func fetchList(_ address: String, saved: URL) async -> [Channel] {
         }
     }
     guard let data = try? Data(contentsOf: saved) else { return [] }
-    return parsePlaylist(String(decoding: data, as: UTF8.self))
+    return parse(String(decoding: data, as: UTF8.self))
 }
 
 // MARK: - 창 크기
@@ -431,7 +462,7 @@ final class Model: ObservableObject {
         loadCountry()
     }
 
-    /// 고른 국가의 iptv-org 채널 목록. 받지 못하면 마지막에 받은 것을 쓴다 (DCL, QSK)
+    /// 고른 국가의 iptv-org 채널 목록. 한국이면 KBS를 앞에 붙인다. 받지 못하면 마지막에 받은 것을 쓴다 (DCL, QSK, KBS)
     func loadCountry() {
         UserDefaults.standard.removeObject(forKey: "playlist")
         fetching?.cancel()
@@ -440,13 +471,16 @@ final class Model: ObservableObject {
         ownList = false
         show([], ifEmpty: "채널 목록을 받는 중")
         let code = country.id.lowercased()
-        let saved = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("my_splayer/\(code).m3u")
-        // 받기 실패를 시험할 때: open ... --args -listURL https://127.0.0.1:1/
+        let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("my_splayer")
+        // 받기 실패를 시험할 때: open ... --args -listURL https://127.0.0.1:1/ -kbsURL https://127.0.0.1:1/
+        let kbsAddress = UserDefaults.standard.string(forKey: "kbsURL") ?? kbsAPI
         let address = UserDefaults.standard.string(forKey: "listURL")
             ?? "https://iptv-org.github.io/iptv/countries/\(code).m3u"
         fetching = Task {
-            let list = await fetchList(address, saved: saved)
+            async let kbs = code == "kr"
+                ? await fetchList(kbsAddress, saved: folder.appendingPathComponent("kbs.json"), parse: parseKBS) : []
+            let others = await fetchList(address, saved: folder.appendingPathComponent("\(code).m3u"))
+            let list = numbered(await kbs + others)
             guard !Task.isCancelled else { return }
             show(list, ifEmpty: "\(country.name) 채널 목록을 받지 못했습니다\n인터넷 연결을 확인하세요")
         }
@@ -1097,6 +1131,37 @@ func selfCheck() {
     // 이름이 없으면 호스트가 이름이 되는데, 디코딩된 줄바꿈이 저장할 때 새 항목을 만들면 안 된다
     precondition(parsePlaylist("https://a%0Ahttps%3A%2F%2Fb.example.com/x\nhttps://a%E2%80%A8b/x\nhttps://example.com/ok").map(\.name) == ["example.com"])
     precondition(parsePlaylist("HTTPS://Example.com/A?b=C").map(\.url) == ["https://Example.com/A?b=C"])  // ffmpeg는 대문자 스킴을 모른다
+    // KBS: TV와 지역 1TV만, 잘못된 항목만 빼고 읽는다
+    let kbs = parseKBS(#"""
+    {"channel": [
+      {"channel_master": [
+        {"channel_type": "TV", "channel_code": "11", "title": "1TV", "item": []},
+        {"channel_type": "TV", "channel_code": "81", "title": "KBS NEWS 24"},
+        {"channel_type": "TV", "channel_code": "12"},
+        {"channel_type": "TV", "channel_code": 13, "title": "숫자 코드"},
+        {"channel_type": "TV", "channel_code": "../x", "title": "나쁜 코드"},
+        {"channel_type": "TV", "channel_code": "14\n", "title": "나쁜 코드"},
+        {"channel_type": "TV", "channel_code": "", "title": "빈 코드"},
+        {"channel_type": "TV", "channel_code": "15", "title": " \u2028 "},
+        "글자", null
+      ]},
+      {"channel_master": [{"channel_type": "TV", "channel_code": "nvod1", "title": "쌈\n\u2028https://example.com/x\u2029\u0085, 마이웨이"}]},
+      {"channel_master": [{"channel_type": "RADIO", "channel_code": "21", "title": "1라디오"}]},
+      {"channel_master": [
+        {"channel_type": "COUNTRY", "channel_code": "10_11", "title": "부산1TV"},
+        {"channel_type": "COUNTRY", "channel_code": "10_21", "title": "부산1라디오"}
+      ]},
+      {"channel_master": [{"channel_type": "DMB", "channel_code": "51", "title": "DMB STAR"}]},
+      {"channel_master": "글자"}, 1
+    ]}
+    """#)
+    precondition(kbs.map(\.name) == ["KBS 1TV", "KBS NEWS 24", "KBS 쌈https://example.com/x, 마이웨이", "KBS 부산1TV"], "\(kbs)")
+    precondition(kbs[3].url == "https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/10_11")
+    precondition(["", "<html>", "[]", "{}", #"{"channel": {}}"#].allSatisfy { parseKBS($0).isEmpty })
+    let joined = numbered(kbs + channels)
+    precondition(joined.map(\.id) == Array(0..<9) && joined.map(\.key) == (kbs + channels).map(\.key))
+    precondition(parsePlaylist(playlistText(joined)) == joined)
+
     let composed = Channel(id: 0, name: "가", url: "https://example.com/\u{AC00}")
     let decomposed = Channel(id: 0, name: "가", url: "https://example.com/\u{1100}\u{1161}")  // 화면에는 같아도 다른 주소다
     precondition(toggled(toggled([], composed), decomposed).count == 2)
@@ -1126,6 +1191,9 @@ func selfCheck() {
         try! Data(stations.utf8).write(to: saved)
         let last = await fetchList(refused, saved: saved)
         precondition(last.count == 4)
+        try! Data(#"{"channel": [{"channel_master": [{"channel_type": "TV", "channel_code": "11", "title": "1TV"}]}]}"#.utf8).write(to: saved)
+        let lastKBS = await fetchList(refused, saved: saved, parse: parseKBS)
+        precondition(lastKBS.map(\.name) == ["KBS 1TV"])
         try? FileManager.default.removeItem(at: saved)
         done.signal()
     }
