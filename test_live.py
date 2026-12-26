@@ -471,6 +471,83 @@ class WindowTest(unittest.TestCase):
         self.assertIsNone(self.window(24, captioned=24.0, ended=True))
 
 
+class CaptionTest(unittest.TestCase):
+    """창 하나를 처리하는 방법: 한 번에 인식할 길이, 다음으로 넘기는 말, 로그 (AIR)"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.log = Path(temp.name, "log")
+        old, ras.LOG_FILE = ras.LOG_FILE, open(self.log, "w", encoding="utf-8")
+        self.addCleanup(setattr, ras, "LOG_FILE", old)
+        self.addCleanup(ras.LOG_FILE.close)
+        self.limits, self.clips = [], []
+        test = self
+
+        class Job(live.LiveJob):
+            @staticmethod
+            def find_speech(servers, pcm, limit):  # 말이 쉬지 않고 이어진다
+                test.limits.append(limit)
+                return ras.group_clips([(0.0, len(pcm) / live.BYTES)], limit)
+
+            def recognize(self, servers, pcm, offset, a, b, moved):
+                test.clips.append((offset + a, offset + b))
+                return [ras.Cue(offset + a, offset + b, "hello", "안녕")]
+        self.job = Job()
+        self.engine = type("E", (), {"servers": FakeServers(), "send": lambda self, kind, **fields: None})()
+        self.session = type("S", (), {"number": 1, "pos": 0.0, "captioned": 0.0})()
+
+    def caption(self, start, length):
+        window = live.Window(self.session, start, bytes(int(length) * live.BYTES), False)
+        live.Engine.caption(self.engine, self.job, window)
+
+    def missed(self):
+        return re.findall(r"자막 없이 (건너뜀|지나감|실패) (\S+)", self.log.read_text("utf-8"))
+
+    def test_longer_clips_only_when_behind(self):
+        for length in (3, 12, 13, 20, 30):
+            self.caption(0.0, length)
+        self.assertEqual(self.limits, [8, 8, 8, 15, 25])
+
+    def test_cut_speech_goes_to_next_window(self):
+        for length, end in ((12, 8.0), (20, 15.0), (30, 25.0)):
+            self.clips.clear()
+            self.caption(0.0, length)
+            self.assertEqual((self.clips, self.session.captioned), ([(0.0, end)], end))
+
+    def test_missed_speech_is_logged(self):
+        self.session.pos = 50.0
+        self.caption(50.0, 12)  # 재생 중에 자막을 켰다. 앞부분은 원래 만들지 않는다
+        self.assertEqual(self.missed(), [])
+        self.assertIn("자막 50.0 재생보다 0.0초 앞섬", self.log.read_text("utf-8"))
+        self.caption(58.0, 12)  # 이어서 처리함
+        self.assertEqual(self.missed(), [])
+        self.session.pos = 100.0
+        self.caption(75.0, 30)  # 66초까지 만들었는데 75초부터 처리하고, 고른 뒤에 100초까지 재생됐다
+        self.assertEqual(self.missed(), [("건너뜀", "66.0-75.0")])
+        self.session.pos = 101.0
+        self.caption(100.0, 20)
+        self.session.pos = 140.0
+        self.caption(115.0, 20)
+        self.assertEqual(self.missed(), [("건너뜀", "66.0-75.0"), ("지나감", "115.0-130.0")])
+
+    def test_failed_recognition_is_logged_and_stops(self):
+        def broken(*args):
+            raise OSError("인식 서버 오류")
+        self.job.recognize = broken
+        self.caption(0.0, 12)
+        self.assertEqual(self.missed(), [("실패", "0.0-8.0")])
+        with self.assertRaises(ras.Fatal):  # 음성 찾기는 되고 인식만 이어서 실패한다
+            self.caption(8.0, 12)
+
+    def test_turning_captions_on_again_is_not_missed(self):
+        self.caption(0.0, 12)
+        self.job = type(self.job)()
+        self.session.pos = 90.0
+        self.caption(90.0, 12)
+        self.assertEqual(self.missed(), [])
+
+
 class ServersTest(unittest.TestCase):
     def test_llama_starts_only_for_translation(self):
         started = []

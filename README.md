@@ -13,17 +13,27 @@ GitHub의 공개 IPTV 모음 [iptv-org](https://github.com/iptv-org/iptv)에 올
 
 아직 프로토타입입니다.
 
-## 필요한 것
-- Apple Silicon Mac, macOS 14 이상, Xcode 명령줄 도구 (`xcode-select --install`)
-- [Homebrew](https://brew.sh)의 python과 ffmpeg: `brew install python ffmpeg`
-- 자막을 쓰려면 whisper.cpp, llama.cpp와 모델 (약 6GB). [my_vp](https://github.com/saibi/my_vp)를 설치하면 모두 준비됩니다.
+## 설치 / 업데이트 / 제거
+Apple Silicon Mac에 [Homebrew](https://brew.sh)와 Xcode 명령줄 도구가 있어야 합니다. 명령줄 도구는 보통 Homebrew와 함께 설치되고, 없으면 `xcode-select --install`로 설치합니다. macOS는 15 이상을 권합니다. 14에서도 앱은 돌지만, Homebrew에 빌드된 패키지가 없어 도구 설치가 오래 걸리거나 실패할 수 있고 설치를 확인하지 않았습니다.
 
-자막은 메모리를 한국어 방송에서 약 2GB, 외국어 방송에서 약 7GB 씁니다 (메모리 32GB인 M1 Max에서 측정).
+설치와 업데이트 (다시 실행하면 업데이트합니다):
+```
+curl -fsSL https://raw.githubusercontent.com/saibi/my_splayer/main/setup.sh | bash -s install
+```
+이 Mac에서 앱을 만들어 `/Applications`에 넣고, 없는 도구(ffmpeg, whisper.cpp, llama.cpp, python)와 자막 모델을 받습니다. 받은 뒤 `open -a my_splayer`로 엽니다. 받다가 끊기면 같은 명령을 다시 실행하세요. 모델을 이어서 받습니다.
 
-## 빌드와 실행
+제거:
 ```
-./build.sh && open build/my_splayer.app
+curl -fsSL https://raw.githubusercontent.com/saibi/my_splayer/main/setup.sh | bash -s uninstall
 ```
+앱, 설정, 캐시, 로그를 지웁니다. 모델은 지울지 물어보고, 도구는 남겨 둡니다. 모델은 [my_vp](https://github.com/saibi/my_vp)와 함께 쓰므로 my_vp가 있으면 다시 받지 않습니다.
+
+자막 모델은 메모리에 맞춰 고릅니다.
+
+| Mac의 메모리 | 받는 모델 | 자막을 켰을 때 쓰는 메모리 |
+| :--- | :--- | :--- |
+| 16GB 이상 | 6.2GB | 한국어 방송 약 2GB, 외국어 방송 약 7GB (M1 Max에서 측정) |
+| 16GB 미만 | 3.4GB (번역이 조금 덜 자연스러움) | 외국어 방송 약 4GB |
 
 ## 사용
 1. 처음 켜면 한국 채널 목록이 나옵니다. 목록 위의 국가 버튼을 누르고 이름이나 코드(예: "일본", "japan", "jp")를 쳐서 다른 국가로 바꿉니다. 고른 국가는 다음에도 그대로입니다.
@@ -56,14 +66,16 @@ GitHub의 공개 IPTV 모음 [iptv-org](https://github.com/iptv-org/iptv)에 올
 - 연결이 끊겼다가 이어지면 앞의 몇십 초가 다시 나올 수 있습니다.
 - 약 4분 넘게 일시정지하면, 다시 재생할 때 남아 있는 가장 앞부분으로 건너뜁니다.
 - 화질이 여러 개인 방송은 시작까지 30초 넘게 걸리기도 합니다. 항상 가장 높은 화질로 받습니다.
+- 메모리 8GB인 M1 MacBook Air에서 외국어 방송을 켜면 처음 30초쯤은 자막이 늦고, 그 뒤로는 재생을 앞섭니다 (2026-12-26 스페인어 뉴스 5분에서 15초 이상 앞섬). 말이 아주 빠르거나 다른 앱이 무거우면 처리가 밀려 자막 몇 개가 늦거나 빠질 수 있습니다. 자꾸 늦으면 설정(Command+,)에서 자막 버퍼를 60초로 늘리고 무거운 앱을 닫으세요.
 - 자막을 만드는 동안 [my_vp](https://github.com/saibi/my_vp)의 자막도 켜면 모델 메모리를 두 배로 씁니다.
 - 번역 품질은 작은 로컬 모델 수준입니다. 노래나 여러 명이 함께 말하는 부분은 자주 틀립니다.
 
 문제가 있으면 `~/Library/Logs/my_splayer.log`를 봅니다. 방송사 서버 이름이 들어 있습니다.
 
 ## 개발
+- 직접 빌드: `./build.sh && open build/my_splayer.app`. 고친 앱을 설치하려면 저장소에서 `./setup.sh install`
 - 자체 검증: `python3 -m unittest`, `build/my_splayer.app/Contents/MacOS/my_splayer --self-check`
-- 구조: `app/main.swift`(화면과 재생), `engine/live.py`(받기와 자막), `engine/ras_engine.py`(my_vp에서 복사한 인식/번역 코드. 여기서 고치지 않습니다)
+- 구조: `app/main.swift`(화면과 재생), `engine/live.py`(받기와 자막), `setup.sh`(설치와 제거), `engine/ras_engine.py`(my_vp에서 복사한 인식/번역 코드. 여기서 고치지 않습니다)
 - 계획과 진행 상태: [plan/README.md](plan/README.md)
 - 에이전트 작업 규칙: [AGENTS.md](AGENTS.md)
 

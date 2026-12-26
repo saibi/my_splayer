@@ -488,7 +488,9 @@ final class Model: ObservableObject {
 
     /// 그냥 재생하면 방송 끝부분에서 시작해 버퍼가 없다. 받아 둔 가장 앞에서 시작한다
     private func begin(_ item: AVPlayerItem) {
-        item.seek(to: oldest(item), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        // macOS 15는 재생 전에 0초로 옮기라고 하면, 옮기지 않고 성공했다고 답한다. 그래서 0.1초 뒤로 옮긴다 (AIR)
+        let start = oldest(item) + CMTime(value: 1, timescale: 10)
+        item.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, item === self.player.currentItem else { return }
                 self.placed = true

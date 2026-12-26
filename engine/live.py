@@ -46,7 +46,7 @@ BYTES = ras.RATE * 2        # 음성 1초의 바이트 수
 
 WINDOW, MAX_WINDOW = 12.0, 30.0   # 음성이 이만큼 모이면 자막을 만든다
 URGENT, URGENT_WINDOW = 8.0, 3.0  # 자막이 재생보다 이만큼도 앞서지 못하면 조금만 모여도 만든다
-CLIP = 8                          # Whisper에 한 번에 넣을 최대 길이. 길면 문장 가운데에서 창이 끝난다
+CLIP, MAX_CLIP = 8, 25            # Whisper에 한 번에 넣을 최대 길이. 평소와 밀렸을 때 (AIR)
 KEEP_CUES = 50
 
 Window = collections.namedtuple("Window", "session start pcm last")
@@ -263,15 +263,20 @@ class LiveJob(ras.Job):
         self.lock = threading.Lock()
         self.cues, self.languages = [], {}
         self.cancelled = False
-        self.failures = 0  # 이어서 실패한 횟수
+        self.failures = collections.Counter()  # 하는 일(음성 찾기, 인식)마다 이어서 실패한 횟수
+        self.last = None   # 마지막으로 처리한 세션 번호
 
-    def must(self, servers, func, *args):
-        """두 번 시도해도 안 되면 그 부분을 건너뛰고, 그런 일이 이어지면 오류로 끝낸다"""
+    def must(self, start, end, servers, func, *args):
+        """두 번 시도해도 안 되면 그 부분(start-end초)을 건너뛰고, 그런 일이 이어지면 오류로 끝낸다"""
         result = self.attempt(servers, func, *args)
-        self.failures = self.failures + 1 if result is None else 0
-        if self.failures >= 2:
+        if result is not None:
+            self.failures[func.__name__] = 0
+            return result
+        ras.log(f"자막 없이 실패 {start:.1f}-{end:.1f}")
+        self.failures[func.__name__] += 1
+        if self.failures[func.__name__] >= 2:
             raise ras.Fatal("자막 만들기가 이어서 실패")
-        return result or []
+        return []
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -460,7 +465,7 @@ class Engine:
             try:
                 ras.check_requirements()
             except ras.Fatal as exc:
-                return self.send("status", text=f"{exc} (my_vp의 setup.sh로 설치)")
+                return self.send("status", text=f"{exc} (README의 설치 명령을 다시 실행하세요)")
             self.servers.open()
         self.captions = on
         self.reset_job()
@@ -525,19 +530,28 @@ class Engine:
     def caption(self, job, window):
         session, start, pcm, last = window
         length = len(pcm) / BYTES
-        clips = job.must(self.servers, job.find_speech, self.servers, pcm, CLIP)
+        # 지나간 음성은 여기서만 알 수 있다. 처음 연 때와 자막을 켠 때는 앞부분을 원래 만들지 않으므로 적지 않는다
+        if job.last == session.number and start > session.captioned:
+            ras.log(f"자막 없이 건너뜀 {session.captioned:.1f}-{start:.1f}")
+        job.last = session.number
+        # Whisper는 짧은 음성도 30초만큼 걸린다. 밀려서 창이 커지면 길게 묶어 따라잡는다 (AIR).
+        # 창보다 5초 짧아야 말이 이어질 때 묶음이 둘이 되어, 잘린 마지막 묶음을 다음 창으로 넘긴다
+        limit = min(MAX_CLIP, max(CLIP, int(length) - 5))
+        clips = job.must(start, start + length, self.servers, job.find_speech, self.servers, pcm, limit)
         clips, end = ras.hold_last(clips, length, at_gap_end=last)
         for a, b in clips:
             if session.pos > start + b:
+                ras.log(f"자막 없이 지나감 {start + a:.1f}-{start + b:.1f}")
                 continue
-            cues = job.must(self.servers, job.recognize, self.servers, pcm, start, a, b, lambda: job.cancelled)
+            cues = job.must(start + a, start + b, self.servers,
+                            job.recognize, self.servers, pcm, start, a, b, lambda: job.cancelled)
             if job.cancelled:
                 return
             job.cues = [*job.cues, *cues][-KEEP_CUES:]
             for cue in cues:
                 self.send("cue", session=session.number, start=cue.start, end=cue.end, text=cue.ko)
             if cues:
-                ras.log(f"자막이 재생보다 {cues[0].start - session.pos:.1f}초 앞섬")
+                ras.log(f"자막 {cues[0].start:.1f} 재생보다 {cues[0].start - session.pos:.1f}초 앞섬")
         session.captioned = start + end
 
     def close(self):
