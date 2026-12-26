@@ -5,6 +5,7 @@ while read -r _ local _ remote; do
   if git cat-file -e "$remote^{commit}" 2>/dev/null; then
     scan log -m "$remote..$local" || exit 1
   else
-    scan log -m "$local" --not --remotes || exit 1
+    # ponytail: 새 브랜치는 이력 전체를 본다. 다른 원격에만 올린 커밋도 여기서는 처음 공개된다. 느려지면 범위를 줄인다
+    scan log -m "$local" || exit 1
   fi
 done
