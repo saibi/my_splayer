@@ -191,6 +191,9 @@ func listAddress(_ country: String) -> String {
     "https://iptv-org.github.io/iptv/" + (country == "ALL" ? "index.m3u" : "countries/\(country.lowercased()).m3u")
 }
 
+/// iptv-org 목록 앞에 KBS를 붙이는 곳 (AKS)
+func hasKBS(_ country: String) -> Bool { ["ALL", "KR"].contains(country) }
+
 /// 한국어나 영어 이름의 일부, 또는 코드로 찾는다. 코드가 맞는 것, 이름의 앞부분이 맞는 것이 먼저다
 func findCountries(_ text: String) -> [Country] {
     let text = text.trimmingCharacters(in: .whitespaces)
@@ -523,7 +526,7 @@ final class Model: ObservableObject {
         loadCountry()
     }
 
-    /// 고른 국가의 iptv-org 채널 목록. 한국이면 KBS를 앞에 붙인다. 받지 못하면 마지막에 받은 것을 쓴다 (DCL, QSK, KBS)
+    /// 고른 국가의 iptv-org 채널 목록. 한국과 전체면 KBS를 앞에 붙인다. 받지 못하면 마지막에 받은 것을 쓴다 (DCL, QSK, KBS, AKS)
     func loadCountry() {
         UserDefaults.standard.removeObject(forKey: "playlist")
         fetching?.cancel()
@@ -538,7 +541,7 @@ final class Model: ObservableObject {
         let address = UserDefaults.standard.string(forKey: "listURL")
             ?? listAddress(country.id)
         fetching = Task {
-            async let kbs = code == "kr"
+            async let kbs = hasKBS(country.id)
                 ? await fetchList(kbsAddress, saved: folder.appendingPathComponent("kbs.json"), parse: parseKBS) : []
             let others = await fetchList(address, saved: folder.appendingPathComponent("\(code).m3u"))
             let list = numbered(await kbs + others)
@@ -1438,6 +1441,7 @@ func selfCheck() {
     precondition(countries.count == 195 && countries.prefix(2).map(\.id) == ["ALL", "INT"] && Set(countries.map(\.id)).count == 195)
     precondition(["all", "전체"].allSatisfy { findCountries($0).first?.id == "ALL" })
     precondition(listAddress("ALL") == "https://iptv-org.github.io/iptv/index.m3u" && listAddress("KR").hasSuffix("/countries/kr.m3u"))
+    precondition(Set(countries.map(\.id).filter(hasKBS)) == ["ALL", "KR"])
     precondition(["일본", " japan ", "jp"].allSatisfy { findCountries($0).map(\.id) == ["JP"] })
     precondition(findCountries("일").first?.id == "JP" && findCountries("일").contains { $0.id == "DE" })
     precondition(["us", "de"].allSatisfy { findCountries($0).first?.id == $0.uppercased() })

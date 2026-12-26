@@ -60,7 +60,7 @@ iptv-org/iptv
 - https://github.com/iptv-org/iptv
 
 KBS 온에어
-- 쓰는 곳: 한국 목록의 KBS 채널과 방송 주소
+- 쓰는 곳: 한국과 전체 목록의 KBS 채널과 방송 주소
 - 공개 문서가 없는 KBS 서버의 기능을 씁니다. 방송의 권리는 KBS에 있습니다
 - https://www.kbs.co.kr
 
