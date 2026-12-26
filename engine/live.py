@@ -480,6 +480,8 @@ class Engine:
         if self.job:
             self.job.cancelled = True
         self.servers.restarts = 0
+        if self.captions and not self.job:  # 앞 작업이 실패하며 남긴 문구를 지운다 (ICN)
+            self.send("status", text="")
         self.job = LiveJob() if self.captions else None
         self.wake.set()
 

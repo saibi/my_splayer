@@ -450,6 +450,8 @@ class EngineTest(unittest.TestCase):
         self.got("ready")
         wait(lambda: [m for m in list(self.sent) if "만들 수 없습니다" in m.get("text", "")])
         self.assertTrue(self.engine.sessions[0].alive())
+        self.do("open", id=2, url="http://example.com/fail", buffer=30)  # 열리지 않는 채널에 앞 채널의 오류가 남지 않는다
+        wait(lambda: [m for m in list(self.sent) if m["type"] == "status"][-1]["text"] == "")
 
 
 class WindowTest(unittest.TestCase):

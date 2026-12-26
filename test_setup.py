@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SETUP = ROOT / "setup.sh"
-SOURCES = ("setup.sh", "build.sh", "VERSION", "app/main.swift", "engine/live.py", "engine/ras_engine.py")
+SOURCES = ("setup.sh", "build.sh", "VERSION", "app/main.swift", "app/icon.icns", "engine/live.py", "engine/ras_engine.py")
 sys.path.insert(0, str(ROOT / "engine"))
 sys.dont_write_bytecode = True
 import ras_engine as ras  # noqa: E402
@@ -290,6 +290,8 @@ class Install(Case):
         self.assertEqual({p.name: p.stat().st_size for p in self.models.iterdir()}, {n: TABLE[n][0] for n in FULL})
         info = plistlib.loads((self.dest / "Contents/Info.plist").read_bytes())
         self.assertEqual(info["CFBundleIdentifier"], ID)
+        icon = self.dest / "Contents/Resources" / (info["CFBundleIconFile"] + ".icns")
+        self.assertEqual(icon.read_bytes(), (ROOT / "app/icon.icns").read_bytes())
 
         (self.fake / "calls").unlink()
         self.put(self.dest / "Contents/Resources/gone.py")
@@ -297,7 +299,7 @@ class Install(Case):
         self.run_setup("install")
         self.assertEqual(self.calls("brew") + self.calls("curl"), [])
         self.assertEqual([p.name for p in self.apps.iterdir()], [self.dest.name])
-        self.assertEqual({p.name for p in (self.dest / "Contents/Resources").rglob("*")}, {"engine", "live.py", "ras_engine.py"})
+        self.assertEqual({p.name for p in (self.dest / "Contents/Resources").rglob("*")}, {"engine", "live.py", "ras_engine.py", "icon.icns"})
 
     def test_old_tools_are_upgraded(self):
         self.run_setup("install")

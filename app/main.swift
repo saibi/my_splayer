@@ -234,6 +234,29 @@ final class Engine {
 
 // MARK: - 재생
 
+/// 잠깐 보여주는 표시를 끈다. 다시 켜면 시간을 처음부터 센다
+@MainActor
+final class HideTimer {
+    private var task: Task<Void, Never>?
+    private var hide: (() -> Void)?
+
+    func start(_ seconds: Double, _ hide: @escaping () -> Void) {
+        task?.cancel()
+        self.hide = hide
+        task = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled { finish() }
+        }
+    }
+
+    /// 시간이 남았어도 바로 끈다
+    func finish() {
+        task?.cancel()
+        hide?()
+        hide = nil
+    }
+}
+
 @MainActor
 final class Model: ObservableObject {
     static let shared = Model()
@@ -254,6 +277,7 @@ final class Model: ObservableObject {
     @Published var caption = ""
     @Published var ahead: Int?         // 남은 버퍼(초). 엔진이 알려준다
     @Published var paused = false
+    @Published var started = false     // 재생이 시작된 뒤 잠깐. "재생 중"을 보여준다
     @Published var filling = ""        // 재생 중에 자막을 켜서 버퍼를 모으는 동안의 안내. 비어 있지 않으면 재생을 멈춘다
     @Published var muted = false
     @Published var notice = ""         // 영상 위에 잠깐 보여주는 볼륨
@@ -262,7 +286,8 @@ final class Model: ObservableObject {
 
     let player = AVPlayer()
     weak var videoView: NSView?
-    private var noticeTimer: Task<Void, Never>?
+    private let noticeTimer = HideTimer(), startedTimer = HideTimer()
+    private var playing: AnyCancellable?
     private var skipFilling = false    // 기다리지 않기로 했다. 늦게 온 fill을 버린다
     private var fittedWidth = false    // 5를 눌러 사이드바를 숨겼다
     private var sizing: Task<Void, Never>?
@@ -285,6 +310,16 @@ final class Model: ObservableObject {
         player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.tick(time.seconds) }
         }
+        // play()를 부른 때가 아니라 실제로 재생되는 때를 따른다. 데이터를 기다리거나 버퍼가 바닥나면 playing이 아니다 (ICN)
+        playing = player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main).removeDuplicates()
+            .sink { [weak self] state in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    guard state == .playing else { return self.startedTimer.finish() }
+                    self.started = true
+                    self.startedTimer.start(5) { [weak self] in self?.started = false }
+                }
+            }
         let center = NotificationCenter.default
         center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.ended() }
@@ -432,7 +467,7 @@ final class Model: ObservableObject {
 
     private func receive(_ message: Message) {
         if message.type == "status" {
-            captionStatus = message.text ?? ""
+            captionStatus = captionsOn ? message.text ?? "" : ""  // 끈 뒤에 늦게 온 문구는 버린다
             return
         }
         if message.type == "cue" {
@@ -563,11 +598,7 @@ final class Model: ObservableObject {
         muted = on
         player.isMuted = on
         notice = on ? "음소거" : "볼륨 \(Int((player.volume * 100).rounded()))%"
-        noticeTimer?.cancel()
-        noticeTimer = Task {
-            try? await Task.sleep(for: .seconds(1.2))
-            if !Task.isCancelled { notice = "" }
-        }
+        noticeTimer.start(1.2) { [weak self] in self?.notice = "" }
     }
 
     // MARK: 창 크기
@@ -644,6 +675,7 @@ final class Model: ObservableObject {
         skipFilling = false
         if !captionsOn {
             caption = ""  // 만들어 둔 자막은 다시 켤 때 쓴다
+            captionStatus = ""
             endFilling()
         }
     }
@@ -773,12 +805,10 @@ struct ContentView: View {
                 .searchable(text: $model.search, placement: .sidebar, prompt: "채널 검색")
                 .navigationSplitViewColumnWidth(min: 160, ideal: 200)
         } detail: {
-            VStack(spacing: 0) {
-                video
-                if !model.fullScreen { statusBar }
-            }
+            video
         }
         .frame(minWidth: 640, minHeight: 360)
+        .toolbar { ToolbarItemGroup(placement: .primaryAction) { controls } }
         .toolbar(model.fullScreen ? .hidden : .automatic, for: .windowToolbar)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
             model.fullScreen = true
@@ -803,17 +833,10 @@ struct ContentView: View {
         GeometryReader { area in
             ZStack(alignment: .bottom) {
                 VideoView(model: model)
-                if !model.notice.isEmpty {
-                    Text(model.notice).font(.title2).foregroundStyle(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                        .padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
+                indicators
                 let message = model.status.isEmpty ? model.filling : model.status
                 if !message.isEmpty {
-                    Text(message).font(.title3).foregroundStyle(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6)).padding()
+                    Text(message).font(.title3).boxed().padding()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if !model.caption.isEmpty {
@@ -830,16 +853,42 @@ struct ContentView: View {
         .background(.black)
     }
 
-    private var statusBar: some View {
-        HStack(spacing: 16) {
-            Button(model.waiting ? "재생" : "일시정지") { model.togglePause() }.disabled(model.ahead == nil)
-            if let ahead = model.ahead { Text("버퍼 \(ahead)초").monospacedDigit() }
-            if model.muted { Text("음소거") }
-            Spacer()
-            Text(model.captionStatus).foregroundStyle(.secondary).lineLimit(1)
-            Toggle("자막", isOn: Binding(get: { model.captionsOn }, set: { _ in model.toggleCaptions() }))
+    /// 영상 왼쪽 위. 있는 것만 위에서부터 쌓는다
+    private var indicators: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.paused {
+                Image(systemName: "pause.fill").font(.largeTitle).accessibilityLabel("일시정지됨").boxed()
+            } else if model.started {
+                Label("재생 중", systemImage: "play.fill").font(.title2).boxed()
+            }
+            if !model.notice.isEmpty {
+                Text(model.notice).font(.title2).boxed()
+            } else if model.muted {
+                Image(systemName: "speaker.slash.fill").font(.title2).accessibilityLabel("음소거").boxed()
+            }
+            if !model.captionStatus.isEmpty { Text(model.captionStatus).font(.callout).boxed() }
         }
-        .font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
+        .padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)  // 영상을 눌러 검색 칸에서 나올 수 있게
+    }
+
+    /// 제목 줄의 오른쪽
+    @ViewBuilder private var controls: some View {
+        if let ahead = model.ahead { Text("버퍼 \(ahead)초").monospacedDigit().padding(.leading, 8) }
+        let play = model.waiting || model.ahead == nil  // 아이콘은 누르면 할 일이다
+        Button(play ? "재생" : "일시정지", systemImage: play ? "play.fill" : "pause.fill") { model.togglePause() }
+            .help(play ? "재생 (Space)" : "일시정지 (Space)").disabled(model.ahead == nil)
+        Toggle("자막", systemImage: "captions.bubble",
+               isOn: Binding(get: { model.captionsOn }, set: { _ in model.toggleCaptions() }))
+            .help("자막 (C)")
+    }
+}
+
+extension View {
+    /// 영상 위의 글자나 아이콘에 어두운 바탕을 깐다
+    func boxed() -> some View {
+        foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -904,6 +953,7 @@ struct SplayerApp: App {
 
 // MARK: - 자체 검증 (--self-check)
 
+@MainActor
 func selfCheck() {
     let list = parsePlaylist("""
     \u{FEFF}#EXTM3U\r
@@ -996,11 +1046,31 @@ func selfCheck() {
     precondition(captions.text(session: 1, at: 4.2) == "b" && captions.text(session: 1, at: 2) == "")
     captions.forget(before: 0, session: 2)
     precondition(captions.text(session: 1, at: 4.5) == "" && captions.text(session: 2, at: 1) == "c")
+    // 설치할 때도 도는 검증이라, 바쁜 Mac에서 늦게 실행되어도 틀리지 않게 한다
+    let timer = HideTimer()
+    var hidden: [String] = []
+    func wait(_ seconds: Double, until done: () -> Bool) {
+        let end = Date(timeIntervalSinceNow: seconds)
+        while !done(), Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    }
+    timer.start(0.05) { hidden.append("a") }
+    wait(10) { !hidden.isEmpty }
+    precondition(hidden == ["a"])
+    let again = Date()
+    timer.start(0.05) { hidden.append("b") }
+    timer.start(0.4) { hidden.append("c") }
+    wait(10) { hidden.count > 1 }
+    precondition(hidden == ["a", "c"] && Date().timeIntervalSince(again) > 0.3, "\(hidden)")  // 앞의 타이머가 끄지 않는다
+    timer.start(0.05) { hidden.append("d") }
+    timer.finish()
+    precondition(hidden == ["a", "c", "d"])  // 바로 끈다
+    wait(0.3) { false }
+    precondition(hidden.count == 3)
     print("self-check: OK")
 }
 
 if CommandLine.arguments.contains("--self-check") {
-    selfCheck()
+    MainActor.assumeIsolated { selfCheck() }
 } else {
     signal(SIGPIPE, SIG_IGN)  // 엔진이 먼저 끝나도 앱은 죽지 않게
     SplayerApp.main()

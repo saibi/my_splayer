@@ -38,7 +38,9 @@ curl -fsSL https://raw.githubusercontent.com/saibi/my_splayer/main/setup.sh | ba
 ## 사용
 1. 처음 켜면 한국 채널 목록이 나옵니다. 목록 위의 국가 버튼을 누르고 이름이나 코드(예: "일본", "japan", "jp")를 쳐서 다른 국가로 바꿉니다. 고른 국가는 다음에도 그대로입니다.
 2. 왼쪽에서 채널을 고릅니다. 보통 몇 초 안에 재생이 시작됩니다. 채널이 많으면 "채널 검색"에 이름의 일부를 칩니다. Return을 누르면 검색 칸에서 나와 단축키를 다시 쓸 수 있습니다.
-3. 자막은 C 키나 오른쪽 아래 "자막"으로 켭니다. 보는 중에 켰는데 버퍼가 모자라면, 잠깐 멈추고 모은 뒤 이어서 재생합니다. 기다리지 않으려면 Space를 누릅니다.
+3. 자막은 C 키나 창 제목 줄 오른쪽 끝의 자막 아이콘으로 켭니다. 보는 중에 켰는데 버퍼가 모자라면, 잠깐 멈추고 모은 뒤 이어서 재생합니다. 기다리지 않으려면 Space를 누릅니다.
+
+제목 줄 오른쪽에 남은 버퍼, 재생/일시정지 버튼, 자막 아이콘이 있습니다. 영상 왼쪽 위에는 일시정지와 음소거가 아이콘으로 계속 나오고, 재생이 시작되면 "재생 중"이 5초 나옵니다. 자막 모델을 준비하는 중이거나 자막에 문제가 있을 때도 여기에 나옵니다. 전체 화면에서는 제목 줄이 없고 왼쪽 위 표시만 나옵니다.
 
 가지고 있는 m3u 파일은 "m3u 파일 열기"로 엽니다. 다음부터 그 파일이 자동으로 열리고, 국가를 고르면 돌아옵니다.
 
@@ -75,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/saibi/my_splayer/main/setup.sh | ba
 ## 개발
 - 직접 빌드: `./build.sh && open build/my_splayer.app`. 고친 앱을 설치하려면 저장소에서 `./setup.sh install`
 - 자체 검증: `python3 -m unittest`, `build/my_splayer.app/Contents/MacOS/my_splayer --self-check`
-- 구조: `app/main.swift`(화면과 재생), `engine/live.py`(받기와 자막), `setup.sh`(설치와 제거), `engine/ras_engine.py`(my_vp에서 복사한 인식/번역 코드. 여기서 고치지 않습니다)
+- 구조: `app/main.swift`(화면과 재생), `app/icon.swift`(앱 아이콘을 그리는 코드. 고치면 파일 머리의 명령으로 `app/icon.icns`를 다시 만듭니다), `engine/live.py`(받기와 자막), `setup.sh`(설치와 제거), `engine/ras_engine.py`(my_vp에서 복사한 인식/번역 코드. 여기서 고치지 않습니다)
 - 계획과 진행 상태: [plan/README.md](plan/README.md)
 - 에이전트 작업 규칙: [AGENTS.md](AGENTS.md)
 
