@@ -218,7 +218,8 @@ class Session:
         """연결에 실패한 이유. 주소에는 인증 정보가 있을 수 있어 뺀다"""
         for line in self.errors:
             if re.search(r"HTTP error|Server returned|rror opening|timed out", line):
-                return re.sub(r"https?://\S+", "", re.sub(r"^\[.*?\] ", "", ras.clean(line)))[:120].strip()
+                # 주소에 공백이 있을 수 있어 어디서 끝나는지 모른다. 뒤를 모두 버린다
+                return re.sub(r"(?i)https?:.*", "", re.sub(r"^\[.*?\] ", "", ras.clean(line)))[:120].strip()
         return ""
 
     def drop(self):

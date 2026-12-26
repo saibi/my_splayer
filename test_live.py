@@ -308,11 +308,16 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([s.number for s in self.engine.sessions], [2, 4])
 
     def test_credentials_stay_out_of_log_and_messages(self):
-        self.do("open", id=1, url="http://user:FAKEPASS@example.com/fail?token=FAKETOKEN", buffer=30)
-        self.got("error")
-        text = (self.work / "log").read_text() + json.dumps(self.sent)
-        self.assertIn("example.com", text)
-        self.assertNotIn("FAKE", text)
+        for n, url in enumerate(("http://user:FAKEPASS@example.com/fail?token=FAKETOKEN",
+                                 "HTTPS://example.com/fail?token=FAKETOKEN",
+                                 "https://example.com/my channel/fail?token=FAKETOKEN"), 1):
+            with self.subTest(url=url):
+                self.sent.clear()
+                self.do("open", id=n, url=url, buffer=30)
+                self.got("error")
+                text = (self.work / "log").read_text() + json.dumps(self.sent)
+                self.assertIn("example.com", text)
+                self.assertNotIn("FAKE", text)
 
     def test_stalled_download_is_restarted(self):
         self.patch(live, "STALL", 0.5)
