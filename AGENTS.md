@@ -3,6 +3,7 @@
 ## 프로젝트
 - 소개: HLS 실시간 방송을 버퍼를 두고 끊김 없이 보고, 한국어 자막을 띄우는 가벼운 macOS 앱. 앱은 Swift(`app/`), 받기와 자막은 Python 표준 라이브러리(`engine/`). 인식/번역 코드(`engine/ras_engine.py`)는 https://github.com/saibi/my_vp 의 `ras.iinaplugin/engine.py`(커밋 `8b18e74`)를 그대로 복사한 것이다. 여기서 고치지 말고, 다시 복사하면 이 커밋 번호도 고친다. 복사한 엔진이나 훅(`.githooks/`, 원본은 `my_vp`)을 바꿨으면 **main에 병합한 뒤** `python3 "$ROOT/../gen_kor_subtitle/check_common.py"`로 원본과 같은지 확인한다 (`$ROOT`는 아래 "워크트리"의 값. 관리 방법은 그 저장소의 `COMMON.md`). `setup.sh`의 모델 표도 `my_vp`의 `setup.sh`가 원본이고, 두 설치가 동시에 같은 모델을 받지 않도록 잠금 파일과 받는 중인 파일(`.my_vp.part`)의 이름도 같아야 한다. 이 표는 `check_common.py`가 비교하지 않으므로 어느 한쪽을 바꾸면 직접 비교한다.
 - 자체 검증과 빌드 명령: `python3 -m unittest` (네트워크와 모델 없이), `./build.sh`, `build/my_splayer.app/Contents/MacOS/my_splayer --self-check`. 재생이나 자막을 바꿨으면 실제 방송으로도 확인한다.
+- 쓰는 도구나 모델, 채널 목록의 출처를 바꾸면 `THIRD_PARTY_NOTICES.txt`(앱의 정보 창에도 나옴)도 고친다. 모델 저장소가 빠졌는지는 `test_setup.py`가 확인한다.
 - 버전 파일: 루트의 `VERSION` (`build.sh`가 `Info.plist`에 넣는다)
 
 ## 소통

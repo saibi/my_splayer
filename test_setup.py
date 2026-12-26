@@ -21,8 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SETUP = ROOT / "setup.sh"
-SOURCES = ("setup.sh", "build.sh", "VERSION", "app/main.swift", "app/icon.icns", "engine/kbs.py", "engine/live.py",
-           "engine/ras_engine.py")
+SOURCES = ("setup.sh", "build.sh", "VERSION", "LICENSE", "THIRD_PARTY_NOTICES.txt", "app/main.swift", "app/icon.icns",
+           "engine/kbs.py", "engine/live.py", "engine/ras_engine.py")
 sys.path.insert(0, str(ROOT / "engine"))
 sys.dont_write_bytecode = True
 import ras_engine as ras  # noqa: E402
@@ -209,6 +209,12 @@ class Install(Case):
                 for name in names:
                     (self.models / name).unlink()
 
+    def test_notices_cover_all_models(self):
+        repos = set(re.findall(r"^\S+ \d+ [0-9a-f]{64} ([^\s\"]+)", SETUP.read_text("utf-8"), re.M))
+        self.assertEqual(len(repos), 4)
+        lines = (ROOT / "THIRD_PARTY_NOTICES.txt").read_text("utf-8").splitlines()
+        self.assertEqual({r for r in repos if f"- https://huggingface.co/{r}" not in lines}, set())
+
     def test_light_disk_space(self):
         self.set("memory", "8589934592")
         self.set("free", "5289460")  # 가벼운 모델 합계 + 2GB보다 1KB 모자람
@@ -293,6 +299,8 @@ class Install(Case):
         self.assertEqual(info["CFBundleIdentifier"], ID)
         icon = self.dest / "Contents/Resources" / (info["CFBundleIconFile"] + ".icns")
         self.assertEqual(icon.read_bytes(), (ROOT / "app/icon.icns").read_bytes())
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+            self.assertEqual((self.dest / "Contents/Resources" / name).read_bytes(), (ROOT / name).read_bytes())
 
         (self.fake / "calls").unlink()
         self.put(self.dest / "Contents/Resources/gone.py")
@@ -303,10 +311,11 @@ class Install(Case):
         self.assert_resources()
 
     def assert_resources(self):
-        """설치한 앱에 엔진 파일이 빠짐없이, 원본 그대로 있고 다른 것은 없다"""
+        """설치한 앱에 엔진 파일과 고지문이 빠짐없이, 원본 그대로 있고 다른 것은 없다"""
         folder = self.dest / "Contents/Resources"
         found = {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
-        wanted = {name: (ROOT / name).read_bytes() for name in SOURCES if name.startswith("engine/")}
+        wanted = {name: (ROOT / name).read_bytes() for name in SOURCES
+                  if name.startswith("engine/") or name in ("LICENSE", "THIRD_PARTY_NOTICES.txt")}
         self.assertEqual(found, {**wanted, "icon.icns": (ROOT / "app/icon.icns").read_bytes()})
 
     def test_old_tools_are_upgraded(self):

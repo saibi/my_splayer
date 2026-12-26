@@ -20,6 +20,9 @@ struct Channel: Identifiable, Hashable {
     /// 이것이 같으면 같은 채널이다. 이름과 id는 목록마다 다르다 (FAV)
     /// String끼리 비교하면 조합형과 완성형 한글처럼 서버에는 다른 주소가 같다고 나온다
     var key: [[UInt8]] { [url, referrer, agent].map { Array($0.utf8) } }
+
+    /// 자동으로 만들어진 것은 조합형과 완성형 주소를 같다고 보아, 주소가 바뀌어도 화면이 옛 채널을 쥐고 있을 수 있다 (FMG)
+    static func == (a: Channel, b: Channel) -> Bool { a.id == b.id && a.name == b.name && a.key == b.key }
 }
 
 /// 기본 목록(iptv-org)에 호출 부호로 적힌 지역 방송의 이름 (DCL-Q2)
@@ -32,13 +35,17 @@ let stationNames = [
     "HLQS-DTV": "OBS경인TV",
 ]
 
+/// m3u의 줄. 앞뒤의 공백과 BOM을 뺀다
+func playlistLines(_ text: String) -> [String] {
+    text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\u{FEFF}"))) }
+}
+
 /// m3u에서 이름과 http(s) 주소를 읽는다. 받은 파일이므로 이름의 제어 문자는 없앤다
 func parsePlaylist(_ text: String) -> [Channel] {
     var channels: [Channel] = []
     var name: String?
     var options: [String: String] = [:]
-    for raw in text.split(whereSeparator: \.isNewline) {
-        let line = raw.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\u{FEFF}")))
+    for line in playlistLines(text) {
         if line.hasPrefix("#EXTINF") {
             var quoted = false  // 속성 값에도 쉼표가 있을 수 있다
             let comma = line.firstIndex { c in
@@ -59,7 +66,7 @@ func parsePlaylist(_ text: String) -> [Channel] {
             }
             // host는 %0A를 줄바꿈으로 바꿔 준다. 이름으로 쓰므로 함께 검사한다
             if clean(line), let url = URL(string: line), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-               let host = url.host, clean(host) {
+               let host = url.host, !host.isEmpty, clean(host) {
                 var title = String(String.UnicodeScalarView((name ?? "").unicodeScalars.filter {
                     !CharacterSet.controlCharacters.contains($0)
                 })).trimmingCharacters(in: .whitespaces)
@@ -117,12 +124,41 @@ func numbered(_ channels: [Channel]) -> [Channel] {
     }
 }
 
-/// 없으면 맨 뒤에 넣고 있으면 뺀다. 화면의 목록이 가리키고 있으므로 남은 것의 id는 바꾸지 않는다
+/// 없는 채널만 list의 순서대로 맨 뒤에 넣는다. 화면의 목록이 가리키고 있으므로 있던 것의 id는 바꾸지 않는다
+func merged(_ favorites: [Channel], _ list: [Channel]) -> [Channel] {
+    var result = favorites, known = Set(favorites.map(\.key))
+    var id = (favorites.map(\.id).max() ?? -1) + 1
+    for channel in list where known.insert(channel.key).inserted {
+        result.append(Channel(id: id, name: channel.name, url: channel.url, referrer: channel.referrer, agent: channel.agent))
+        id += 1
+    }
+    return result
+}
+
+/// 없으면 맨 뒤에 넣고 있으면 뺀다
 func toggled(_ favorites: [Channel], _ channel: Channel) -> [Channel] {
     let rest = favorites.filter { $0.key != channel.key }
-    if rest.count < favorites.count { return rest }
-    return rest + [Channel(id: (rest.map(\.id).max() ?? -1) + 1, name: channel.name, url: channel.url,
-                           referrer: channel.referrer, agent: channel.agent)]
+    return rest.count < favorites.count ? rest : merged(rest, [channel])
+}
+
+/// 즐겨찾기 백업 파일. 다른 플레이어에서도 열린다 (FMG)
+func backupText(_ favorites: [Channel]) -> String { "#EXTM3U\n" + playlistText(favorites) }
+
+/// 채널 목록이 아니라 HLS 방송 하나의 재생목록인지. parsePlaylist는 그 안의 영상 조각을 채널로 읽는다
+func isStream(_ text: String) -> Bool {
+    playlistLines(text).contains { $0.hasPrefix("#EXT-X-TARGETDURATION") || $0.hasPrefix("#EXT-X-STREAM-INF") }
+}
+
+struct Refused: LocalizedError { let errorDescription: String? }
+
+/// 즐겨찾기로 복원할 파일의 채널 (중복 제외). 바꾸면 지금 목록이 없어지므로 미심쩍은 파일은 받지 않는다 (FMG)
+func readBackup(_ data: Data) throws -> [Channel] {
+    // String(decoding:as:)은 다른 인코딩의 이름과 주소를 깨진 채로 읽는다
+    guard let text = String(data: data, encoding: .utf8) else { throw Refused(errorDescription: "UTF-8로 저장된 파일이 아닙니다.") }
+    if isStream(text) { throw Refused(errorDescription: "채널 목록이 아닙니다. 방송 하나의 재생목록입니다.") }
+    let list = merged([], parsePlaylist(text))
+    if list.isEmpty { throw Refused(errorDescription: "채널이 없는 파일입니다.") }
+    return list
 }
 
 struct Country: Identifiable {
@@ -130,7 +166,7 @@ struct Country: Identifiable {
     let name, english: String
 }
 
-/// iptv-org에 채널 목록이 있는 곳 (2026-12-25). 한국어 이름순이고 국제가 맨 앞이다
+/// iptv-org에 채널 목록이 있는 곳 (2026-12-25). 한국어 이름순이고 전체와 국제가 맨 앞이다
 let countries: [Country] = {
     let codes = """
     AD AE AF AG AL AM AO AR AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BN BO BQ BR BS BY BZ CA CD CG CH CI CL
@@ -146,9 +182,14 @@ let countries: [Country] = {
         return Country(id: String(code), name: korean.localizedString(forRegionCode: region) ?? region,
                        english: english.localizedString(forRegionCode: region) ?? region)
     }
-    return [Country(id: "INT", name: "국제", english: "International")]
+    return [Country(id: "ALL", name: "전체", english: "All"), Country(id: "INT", name: "국제", english: "International")]
         + list.sorted { $0.name.compare($1.name, locale: korean) == .orderedAscending }
 }()
+
+/// 전체는 국가별 목록과 다른 곳에 있다 (FMG)
+func listAddress(_ country: String) -> String {
+    "https://iptv-org.github.io/iptv/" + (country == "ALL" ? "index.m3u" : "countries/\(country.lowercased()).m3u")
+}
 
 /// 한국어나 영어 이름의 일부, 또는 코드로 찾는다. 코드가 맞는 것, 이름의 앞부분이 맞는 것이 먼저다
 func findCountries(_ text: String) -> [Country] {
@@ -174,7 +215,7 @@ func collect<Bytes: AsyncSequence>(_ bytes: Bytes, limit: Int) async throws -> D
     return data
 }
 
-/// 실패하면 nil. 전체를 10초와 1MB로 제한한다
+/// 실패하면 nil. 전체를 10초와 10MB로 제한한다. 모든 채널의 목록이 2.6MB다 (2026-12-26)
 func download(_ url: URL) async -> Data? {
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForResource = 10
@@ -182,7 +223,7 @@ func download(_ url: URL) async -> Data? {
     defer { session.invalidateAndCancel() }
     guard let (bytes, response) = try? await session.bytes(from: url),
           (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-    return try? await collect(bytes, limit: 1_000_000)
+    return try? await collect(bytes, limit: 10_000_000)
 }
 
 /// 목록을 받아 saved에 저장한다. 받지 못했거나 채널이 없으면 저장해 둔 마지막 목록을 준다
@@ -328,6 +369,7 @@ final class Model: ObservableObject {
     @Published private(set) var showingFavorites = UserDefaults.standard.bool(forKey: "showFavorites") {
         didSet { UserDefaults.standard.set(showingFavorites, forKey: "showFavorites") }
     }
+    @Published var managing = false    // 즐겨찾기 관리 시트 (FMG)
     @Published var country = UserDefaults.standard.string(forKey: "country")
         .flatMap { code in countries.first { $0.id == code } } ?? countries.first { $0.id == "KR" }!
     @Published var ownList = false     // 국가 목록 대신 사용자의 m3u 파일을 열었다
@@ -430,15 +472,34 @@ final class Model: ObservableObject {
         show(favorites, ifEmpty: "즐겨찾기가 없습니다\n채널을 오른쪽 클릭해 추가하세요")
     }
 
-    func toggleFavorite(_ channel: Channel) {
-        favorites = toggled(favorites, channel)
-        UserDefaults.standard.set(playlistText(favorites), forKey: "favorites")
+    /// 즐겨찾기를 바꾸는 유일한 곳
+    private func save(_ list: [Channel]) {
+        favorites = list
+        UserDefaults.standard.set(playlistText(list), forKey: "favorites")
         if showingFavorites { listFavorites() }
     }
 
-    func choosePlaylist() {
+    func toggleFavorite(_ channel: Channel) { save(toggled(favorites, channel)) }
+
+    func removeFavorites(_ ids: Set<Int>) { save(favorites.filter { !ids.contains($0.id) }) }
+
+    func moveFavorites(from: IndexSet, to: Int) {
+        var list = favorites
+        list.move(fromOffsets: from, toOffset: to)
+        save(list)
+    }
+
+    /// replacing이면 지금 목록을 버린다 (FMG-Q2)
+    func restoreFavorites(_ list: [Channel], replacing: Bool) { save(merged(replacing ? [] : favorites, list)) }
+
+    func playlistPanel() -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["m3u", "m3u8"].compactMap { UTType(filenameExtension: $0) }
+        return panel
+    }
+
+    func choosePlaylist() {
+        let panel = playlistPanel()
         panel.begin { [weak self] response in
             if response == .OK, let path = panel.url?.path { self?.load(path) }
         }
@@ -475,7 +536,7 @@ final class Model: ObservableObject {
         // 받기 실패를 시험할 때: open ... --args -listURL https://127.0.0.1:1/ -kbsURL https://127.0.0.1:1/
         let kbsAddress = UserDefaults.standard.string(forKey: "kbsURL") ?? kbsAPI
         let address = UserDefaults.standard.string(forKey: "listURL")
-            ?? "https://iptv-org.github.io/iptv/countries/\(code).m3u"
+            ?? listAddress(country.id)
         fetching = Task {
             async let kbs = code == "kr"
                 ? await fetchList(kbsAddress, saved: folder.appendingPathComponent("kbs.json"), parse: parseKBS) : []
@@ -484,10 +545,6 @@ final class Model: ObservableObject {
             guard !Task.isCancelled else { return }
             show(list, ifEmpty: "\(country.name) 채널 목록을 받지 못했습니다\n인터넷 연결을 확인하세요")
         }
-    }
-
-    var shownChannels: [Channel] {
-        search.isEmpty ? channels : channels.filter { $0.name.localizedStandardContains(search) }
     }
 
     func focusSearch() {
@@ -896,26 +953,177 @@ struct CountryPicker: View {
     }
 }
 
+/// 왼쪽 채널 목록. 1만 개가 넘으면 다시 계산하는 데 0.1초가 걸리므로, 버퍼 숫자처럼 상관없는 것이 바뀔 때는
+/// 다시 계산하지 않게 값만 받는다. Model을 관찰하지 않는다 (FMG)
+struct ChannelList: View, Equatable {
+    let channels: [Channel]
+    let search: String
+    let selection: Int?
+    let favorites: [Channel]
+    let showingFavorites: Bool
+
+    var body: some View {
+        let shown = search.isEmpty ? channels : channels.filter { $0.name.localizedStandardContains(search) }
+        let keys = Set(favorites.map(\.key))
+        List(shown, selection: Binding(get: { selection }, set: { Model.shared.pick($0) })) { channel in
+            row(channel, favorite: keys.contains(channel.key))
+        }
+        .overlay {
+            if shown.isEmpty, !channels.isEmpty {
+                Text("맞는 채널이 없습니다").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func row(_ channel: Channel, favorite: Bool) -> some View {
+        HStack {
+            Text(channel.name)
+            Spacer(minLength: 0)
+            if favorite, !showingFavorites {
+                Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("즐겨찾기")
+            }
+        }
+        .contentShape(Rectangle())  // 이름 옆의 빈 곳에서도 메뉴가 나온다
+        .contextMenu {
+            Button(favorite ? "즐겨찾기에서 빼기" : "즐겨찾기에 추가") { Model.shared.toggleFavorite(channel) }
+        }
+    }
+}
+
+/// 즐겨찾기 관리 시트 (FMG-Q1). 여기서 행을 눌러도 재생하지 않는다
+struct FavoritesView: View {
+    let favorites: [Channel]  // Model을 관찰하면 버퍼 숫자가 바뀔 때마다 목록을 다시 계산한다
+    @State private var selected: Set<Int> = []
+    @State private var ask: Ask?
+    @State private var reading = false  // 복원할 파일을 읽는 중
+    @Environment(\.dismiss) private var dismiss
+
+    /// 시트 위에 띄우는 확인이나 알림
+    private enum Ask {
+        case remove(Set<Int>)
+        case restore([Channel])
+        case failure(String, String)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("즐겨찾기 관리").font(.headline)
+            List(selection: $selected) {
+                ForEach(favorites) { Text($0.name) }
+                    .onMove { Model.shared.moveFavorites(from: $0, to: $1) }
+            }
+            .onDeleteCommand { if !selected.isEmpty { ask = .remove(selected) } }
+            .overlay { if favorites.isEmpty { Text("즐겨찾기가 없습니다").foregroundStyle(.secondary) } }
+            Text("끌어서 순서를 바꿉니다. Shift나 Command를 누른 채 클릭하면 여러 개를 고릅니다.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("선택 삭제") { ask = .remove(selected) }.disabled(selected.isEmpty)
+                Button("모두 삭제") { ask = .remove(Set(favorites.map(\.id))) }.disabled(favorites.isEmpty)
+                Spacer()
+                Button("백업...") { backUp() }.disabled(favorites.isEmpty)
+                Button("복원...") { restore() }
+                Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .disabled(reading)
+        .padding().frame(width: 520, height: 440)
+        .alert(title, isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }), presenting: ask) { ask in
+            switch ask {
+            case .remove(let ids):
+                Button("삭제", role: .destructive) { change { $0.removeFavorites(ids) } }
+                Button("취소", role: .cancel) {}
+            case .restore(let list):
+                if favorites.isEmpty {
+                    Button("복원") { change { $0.restoreFavorites(list, replacing: true) } }
+                } else {
+                    Button("합치기") { change { $0.restoreFavorites(list, replacing: false) } }
+                    Button("바꾸기", role: .destructive) { change { $0.restoreFavorites(list, replacing: true) } }
+                }
+                Button("취소", role: .cancel) {}
+            case .failure:
+                Button("확인") {}
+            }
+        } message: { ask in
+            switch ask {
+            case .remove: Text("되돌릴 수 없습니다. 필요하면 먼저 백업하세요.")
+            case .restore(let list):
+                let counts = "파일에 채널 \(list.count)개가 있고, 그중 새 채널은 \(merged(favorites, list).count - favorites.count)개입니다."
+                Text(favorites.isEmpty ? counts : counts + "\n합치기는 새 채널만 맨 뒤에 넣고, 바꾸기는 지금 즐겨찾기 \(favorites.count)개를 지우고 파일의 것을 넣습니다.")
+            case .failure(_, let reason): Text(reason)
+            }
+        }
+    }
+
+    private var title: String {
+        switch ask {
+        case .remove(let ids): "채널 \(ids.count)개를 즐겨찾기에서 지울까요?"
+        case .restore: "즐겨찾기를 복원할까요?"
+        case .failure(let title, _): title
+        case nil: ""
+        }
+    }
+
+    /// 지운 id를 나중에 넣은 채널이 다시 쓸 수 있으므로 선택을 비운다
+    private func change(_ action: (Model) -> Void) {
+        action(Model.shared)
+        selected = []
+    }
+
+    /// 파일 창을 이 시트에 붙인다. 따로 띄우면 고르는 동안 시트를 닫을 수 있다
+    private func present(_ panel: NSSavePanel, _ done: @escaping (URL) -> Void) {
+        guard let sheet = Model.shared.videoView?.window?.attachedSheet else { return }
+        panel.beginSheetModal(for: sheet) { response in
+            if response == .OK, let url = panel.url { done(url) }
+        }
+    }
+
+    private func backUp() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "m3u")].compactMap { $0 }
+        let day = Date.now.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+        panel.nameFieldStringValue = "my_splayer-favorites-\(day).m3u"
+        present(panel) { url in
+            do {
+                try Data(backupText(favorites).utf8).write(to: url, options: .atomic)
+            } catch {
+                ask = .failure("백업하지 못했습니다", error.localizedDescription)
+            }
+        }
+    }
+
+    private func restore() {
+        present(Model.shared.playlistPanel()) { url in
+            reading = true
+            Task {
+                do {  // 수십 MB인 목록은 읽는 데 몇 초가 걸린다. 그동안 화면과 자막이 멈추지 않게 한다
+                    ask = .restore(try await Task.detached { try readBackup(Data(contentsOf: url)) }.value)
+                } catch {
+                    ask = .failure("복원하지 못했습니다", error.localizedDescription)
+                }
+                reading = false
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model = Model.shared
 
     var body: some View {
         NavigationSplitView(columnVisibility: $model.columns) {
-            let shown = model.shownChannels
-            let favorites = Set(model.favorites.map(\.key))
-            List(shown, selection: Binding(get: { model.selection }, set: { model.pick($0) })) { channel in
-                row(channel, favorite: favorites.contains(channel.key))
-            }
-                .overlay {
-                    if model.channels.isEmpty { openPrompt } else if shown.isEmpty {
-                        Text("맞는 채널이 없습니다").font(.callout).foregroundStyle(.secondary)
-                    }
-                }
+            ChannelList(channels: model.channels, search: model.search, selection: model.selection,
+                        favorites: model.favorites, showingFavorites: model.showingFavorites)
+                .equatable()
+                .overlay { if model.channels.isEmpty { openPrompt } }  // 안내만 바뀔 때가 있어 목록 밖에 둔다
                 .safeAreaInset(edge: .top) {
                     HStack {
                         Toggle("즐겨찾기", systemImage: model.showingFavorites ? "star.fill" : "star",
                                isOn: Binding(get: { model.showingFavorites }, set: { model.showFavorites($0) }))
                             .toggleStyle(.button).labelStyle(.iconOnly).help("즐겨찾기")
+                        if model.showingFavorites {
+                            Button("즐겨찾기 관리", systemImage: "list.bullet") { model.managing = true }
+                                .labelStyle(.iconOnly).help("즐겨찾기 관리")
+                        }
                         CountryPicker()
                     }.padding(.horizontal, 10)
                 }
@@ -925,6 +1133,7 @@ struct ContentView: View {
             video
         }
         .frame(minWidth: 640, minHeight: 360)
+        .sheet(isPresented: $model.managing) { FavoritesView(favorites: model.favorites) }
         .toolbar { ToolbarItemGroup(placement: .primaryAction) { controls } }
         .toolbar(model.fullScreen ? .hidden : .automatic, for: .windowToolbar)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
@@ -934,20 +1143,6 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             model.fullScreen = false
             model.columns = .all
-        }
-    }
-
-    private func row(_ channel: Channel, favorite: Bool) -> some View {
-        HStack {
-            Text(channel.name)
-            Spacer(minLength: 0)
-            if favorite, !model.showingFavorites {
-                Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("즐겨찾기")
-            }
-        }
-        .contentShape(Rectangle())  // 이름 옆의 빈 곳에서도 메뉴가 나온다
-        .contextMenu {
-            Button(favorite ? "즐겨찾기에서 빼기" : "즐겨찾기에 추가") { model.toggleFavorite(channel) }
         }
     }
 
@@ -1009,9 +1204,13 @@ struct ContentView: View {
         let play = model.waiting || model.ahead == nil  // 아이콘은 누르면 할 일이다
         Button(play ? "재생" : "일시정지", systemImage: play ? "play.fill" : "pause.fill") { model.togglePause() }
             .help(play ? "재생 (Space)" : "일시정지 (Space)").disabled(model.ahead == nil)
-        Toggle("자막", systemImage: "captions.bubble",
-               isOn: Binding(get: { model.captionsOn }, set: { _ in model.toggleCaptions() }))
-            .help("자막 (C)")
+        // Toggle은 켜도 바탕만 조금 바뀌어 구별되지 않는다 (FMG)
+        Button { model.toggleCaptions() } label: {
+            Label("자막", systemImage: model.captionsOn ? "captions.bubble.fill" : "captions.bubble")
+                .foregroundStyle(model.captionsOn ? Color.accentColor : .primary)
+        }
+        .accessibilityValue(model.captionsOn ? "켜짐" : "꺼짐")
+        .help(model.captionsOn ? "자막 끄기 (C)" : "자막 켜기 (C)")
     }
 }
 
@@ -1046,9 +1245,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
+/// 버전과 저작권은 Info.plist에서 나온다. .version을 비우지 않으면 버전이 두 번 나온다
+func showAbout() {
+    var options: [NSApplication.AboutPanelOptionKey: Any] = [.version: ""]
+    if let url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "txt"),
+       let text = try? String(contentsOf: url, encoding: .utf8) {
+        options[.credits] = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.textColor,
+        ])
+    }
+    NSApp.orderFrontStandardAboutPanel(options: options)
+}
+
 struct SplayerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var model = Model.shared
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
     var body: some Scene {
         Window("my_splayer", id: "main") { ContentView() }
@@ -1058,7 +1270,11 @@ struct SplayerApp: App {
                     Button("m3u 파일 열기...") { model.choosePlaylist() }.keyboardShortcut("o")
                     Button("채널 목록 새로 받기") { model.loadCountry() }
                     Button("채널 검색") { model.focusSearch() }.keyboardShortcut("f")
+                    Divider()
+                    Button("즐겨찾기 관리...") { model.managing = true }
                 }
+                CommandGroup(replacing: .appInfo) { Button("About my_splayer") { showAbout() } }
+                CommandGroup(replacing: .help) { Button("my_splayer \(version) 정보와 라이선스") { showAbout() } }
                 CommandMenu("재생") {
                     // 수식키 없는 키는 Model.press가 받는다
                     Button(model.waiting ? "재생 (Space)" : "일시정지 (Space)") { model.togglePause() }
@@ -1165,12 +1381,32 @@ func selfCheck() {
     let composed = Channel(id: 0, name: "가", url: "https://example.com/\u{AC00}")
     let decomposed = Channel(id: 0, name: "가", url: "https://example.com/\u{1100}\u{1161}")  // 화면에는 같아도 다른 주소다
     precondition(toggled(toggled([], composed), decomposed).count == 2)
+    precondition(composed != decomposed)  // 같다고 하면 채널 목록이 갱신되지 않는다
     let a = Channel(id: 7, name: "가", url: "https://example.com/a"), renamed = Channel(id: 8, name: "나", url: a.url)
     let withReferrer = Channel(id: 7, name: "가", url: a.url, referrer: "r"), withAgent = Channel(id: 7, name: "가", url: a.url, agent: "r")
     let three = [a, withReferrer, withAgent].reduce([]) { toggled($0, $1) }
     precondition(three.map(\.id) == [0, 1, 2] && three.map(\.key) == [a, withReferrer, withAgent].map(\.key))  // 헤더가 다르면 따로
     precondition(toggled(three, renamed) == [three[1], three[2]])  // 이름만 다르면 같은 채널이다. 남은 것의 id는 그대로
     precondition(toggled(toggled(three, withReferrer), withReferrer).map(\.id) == [0, 2, 3])
+
+    // 백업과 복원 (FMG)
+    let moved = [channels[3], channels[0], channels[4], channels[2], channels[1]]
+    let backup = parsePlaylist(backupText(moved))
+    precondition(backupText(moved).hasPrefix("#EXTM3U\n") && backup.map(\.name) == moved.map(\.name) && backup.map(\.key) == moved.map(\.key))
+    let b = Channel(id: 0, name: "b", url: "https://example.com/b"), c = Channel(id: 7, name: "c", url: "https://example.com/c")
+    let both = [three[2], three[0]]  // id가 2, 0인 채널
+    let combined = merged(both, [b, renamed, c, b])  // 새 것, 이름만 다른 것, 새 것, 파일 안의 중복
+    precondition(Array(combined.prefix(2)) == both && combined.map(\.id) == [2, 0, 3, 4] && combined.map(\.name) == ["가", "가", "b", "c"])
+    precondition(merged([], [renamed, c, c, b]).map(\.name) == ["나", "c", "b"])
+    precondition(isStream("#EXTM3U\r\n#EXT-X-VERSION:3\r\n#EXT-X-TARGETDURATION:6\r\n#EXTINF:6,\r\nhttps://example.com/1.ts"))
+    precondition(isStream("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://example.com/1.m3u8"))
+    precondition(["TARGETDURATION:6", "STREAM-INF:BANDWIDTH=1"].allSatisfy { isStream("\u{FEFF}#EXT-X-\($0)\nhttps://example.com/1") })
+    precondition(!isStream(backupText(moved)) && !isStream("#EXTM3U\n#EXTINF:-1,#EXT-X-STREAM-INF\nhttps://example.com/1"))
+    let korean = Data("#EXTINF:-1,".utf8) + Data([0xBC, 0xAD, 0xBF, 0xEF]) + Data("\nhttps://example.com/1".utf8)  // CP949로 쓴 "서울"
+    for data in [korean, Data("#EXTM3U\n".utf8), Data("#EXTM3U\n#EXT-X-TARGETDURATION:6\nhttps://example.com/1.ts".utf8), Data("http://:80/a".utf8)] {
+        precondition((try? readBackup(data)) == nil)
+    }
+    precondition((try! readBackup(Data((backupText(moved) + backupText([moved[0]])).utf8))).map(\.key) == moved.map(\.key))
 
     let saved = FileManager.default.temporaryDirectory.appendingPathComponent("my_splayer-check-\(getpid()).m3u")
     let refused = "https://127.0.0.1:1/"  // 바로 거절되는 주소
@@ -1199,13 +1435,15 @@ func selfCheck() {
     }
     done.wait()
 
-    precondition(countries.count == 194 && countries[0].id == "INT" && Set(countries.map(\.id)).count == 194)
+    precondition(countries.count == 195 && countries.prefix(2).map(\.id) == ["ALL", "INT"] && Set(countries.map(\.id)).count == 195)
+    precondition(["all", "전체"].allSatisfy { findCountries($0).first?.id == "ALL" })
+    precondition(listAddress("ALL") == "https://iptv-org.github.io/iptv/index.m3u" && listAddress("KR").hasSuffix("/countries/kr.m3u"))
     precondition(["일본", " japan ", "jp"].allSatisfy { findCountries($0).map(\.id) == ["JP"] })
     precondition(findCountries("일").first?.id == "JP" && findCountries("일").contains { $0.id == "DE" })
     precondition(["us", "de"].allSatisfy { findCountries($0).first?.id == $0.uppercased() })
     precondition(findCountries("uk").first?.name == "영국" && findCountries("Cote").first?.id == "CI")
     precondition(findCountries("없는 나라").isEmpty)
-    precondition(findCountries("").count == 194)
+    precondition(findCountries("").count == 195)
 
     let screen = NSRect(x: 0, y: 0, width: 1728, height: 1084)
     let window = NSRect(x: 300, y: 200, width: 1100, height: 600), video = NSSize(width: 900, height: 520)
